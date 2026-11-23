@@ -1,31 +1,13 @@
 // ==================== CHAT-SERVER.JS ====================
-// VERSION: 4.6.0-FULL-HARDENED
-// - KODE v4.5.9 DIPERTAHANKAN 100%
-// - Fix 100% (tambahan dari v4.5.9):
-//   [H1]  _cleanupUserCompletely: timeout D1 (forceDelete + lightDelete)
-//   [H2]  _updateNumber: batch broadcast + yield (anti CPU spike)
-//   [H3]  broadcast: JSON.stringify aman (anti circular/BigInt throw)
-//   [H4]  _restoreAllState: batch broadcast akhir + yield
-//   [H5]  _nextMultyChat: hapus double D1 write number (redundan)
-//   [H6]  _ensureHistoryTable: guard D1 error (anti retry spam)
-//   [H7]  _saveHistoryChat: timeout D1 (anti hang)
-//   [H8]  _loadHistoryChat: timeout D1
-//   [H9]  _checkAndResetHistory: timeout D1
-//   [H10] _loadMultyFromTable: timeout D1 per query
-//   [H11] _forceDeleteFromD1: timeout D1
-//   [H12] _lightDeleteAllSeatsForUser: timeout D1
-//   [H13] _wipeUserEverywhere: timeout D1
-//   [H14] _saveSeat/_savePoint/_saveMute/_saveCurrentNumber: timeout D1
-//   [H15] _updateSeatInRoom: timeout D1 delete loop
-//   [H16] _deleteSeatInRoom: timeout D1
-//   [H17] _verifyAndCleanupOrphanSeats: timeout D1
-//   [H18] _saveUserNoimgCache/_saveUserColorCache: timeout D1
-//   [H19] _loadUserNoimgCache/_loadUserColorCache: timeout D1
-//   [H20] _saveMultyChatToTable/_saveMultyNumberToTable/_saveMultyIndexToTable/_saveMultyRunningToTable/_deleteMultyChatFromTable: timeout D1
-//   [H21] _restoreAllState: getAlarm optional chain aman
-//   [H22] fetch: guard isDestroyed tambahan
-//   [H23] _withLock: cleanup lock jika fn throw (anti deadlock)
-//   [H24] _cleanupUserCompletely: guard isDestroyed di close
+// VERSION: 4.6.1-LEAK-HARDENED
+// - KODE v4.6.0-FULL-HARDENED DIPERTAHANKAN & DIPERBAIKI KEBOCORANNYA
+// - Tambahan perbaikan v4.6.1:
+//   [L1] _trackTimeout & _clearAllTimers: lacak dan bersihkan setTimeout saat destroy()
+//   [L2] webSocketMessage: pakai _withTimeout agar timer selalu di-clear
+//   [L3] _saveHistoryChat: kurangi loop SELECT D1 berulang saat collision timestamp
+//   [L4] _scheduleSaveNoimgCache / _scheduleSaveColorCache: debounce write D1 cache
+//   [L5] _verifyAndCleanupOrphanSeats: periksa semua seat tanpa skip 2 dari 3
+//   [L6] _getWsRoom / _getWsUsername: konsistensi properti ws di event handler
 
 const C = {
   MAX_SEATS: 45,
@@ -73,12 +55,13 @@ const C = {
   HISTORY_TIMEOUT_MS: 5000,
   BROADCAST_BATCH_YIELD: 4,
   MULTY_HISTORY_TIMEOUT_MS: 3000,
+  // FIX v4.6.1
+  CACHE_SAVE_DEBOUNCE_MS: 250,
 };
 
 const ROOMS = [
-  "LowCard", "Quiz", "General", "BESTIES","Sweet Memories", "Noxxeliverothcifsa","Lounge Talk"
- , "Happy Vibes","LOVE BIRDS","Desi Mahal", "Relax & Chat",
-  
+  "LowCard", "Quiz", "General", "BESTIES", "Sweet Memories", "Noxxeliverothcifsa", "Lounge Talk",
+  "Happy Vibes", "LOVE BIRDS", "Desi Mahal", "Relax & Chat",
   "The Chatter Room"
 ];
 
@@ -91,9 +74,9 @@ const DEFAULT_MULTY_ROOM = "Gacor";
 const DEFAULT_MULTY_COLOR = "6";
 const DEFAULT_MULTY_TEXT_COLOR = "5";
 
-const K_CHAT   = (room) => `chat_multy_${room}`;
+const K_CHAT = (room) => `chat_multy_${room}`;
 const K_NUMBER = (room) => `number_${room}`;
-const K_INDEX  = (room) => `index_${room}`;
+const K_INDEX = (room) => `index_${room}`;
 const K_RUNNING = (room) => `multy_running_${room}`;
 const K_MULTY_NOIMG_CACHE = 'multy_noimg_cache';
 const K_MULTY_COLOR_CACHE = 'multy_color_cache';
@@ -101,7 +84,6 @@ const K_HISTORY_TABLE = (room) => `chat_history_${String(room).replace(/[^a-zA-Z
 
 const _wsCleanupState = new WeakMap();
 
-// FIX F1: _withTimeout clear timer di finally (anti timer leak)
 function _withTimeout(promise, ms, label = 'operation') {
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
@@ -121,7 +103,6 @@ function _parseColorVal(v, def) {
   return isNaN(n) ? def : n;
 }
 
-// FIX H3: safe stringify
 function _safeStringify(obj) {
   try {
     return JSON.stringify(obj);
@@ -163,6 +144,8 @@ export class ChatServer {
       this._userIndex = new Map();
       this._userNoimgCache = new Map();
       this._userColorCache = new Map();
+      this._noimgSaveTimer = null;
+      this._colorSaveTimer = null;
 
       this._globalLocks = new Map();
       this._roomLocks = new Map();
@@ -231,7 +214,7 @@ export class ChatServer {
         .then(() => {})
         .catch(() => {});
 
-    } catch(e) {
+    } catch (e) {
       this._restored = true;
       this._restoreDone = true;
       this._isRestoring = false;
@@ -250,6 +233,9 @@ export class ChatServer {
       this._userIndex = new Map();
       this._userNoimgCache = new Map();
       this._userColorCache = new Map();
+      this._noimgSaveTimer = null;
+      this._colorSaveTimer = null;
+      this._allTimers = new Set();
       this._pendingEvents = [];
       this._eventQueue = [];
       this.db = null;
@@ -272,8 +258,63 @@ export class ChatServer {
   }
 
   // ============================================================
-  // HELPER: attachment WS
+  // HELPER: Timer tracking & cleanup [L1]
   // ============================================================
+  _trackTimeout(fn, delayMs) {
+    if (this.isDestroyed || this.closing) return null;
+    if (!this._allTimers) this._allTimers = new Set();
+    let id = null;
+    id = setTimeout(() => {
+      if (this._allTimers && id !== null) {
+        this._allTimers.delete(id);
+      }
+      if (this.isDestroyed || this.closing) return;
+      try {
+        const res = fn();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
+        }
+      } catch (e) {}
+    }, delayMs);
+    this._allTimers.add(id);
+    return id;
+  }
+
+  _cleartrackedTimeout(id) {
+    if (id !== null && id !== undefined) {
+      try { clearTimeout(id); } catch (e) {}
+      try { this._allTimers?.delete(id); } catch (e) {}
+    }
+  }
+
+  _clearAllTimers() {
+    if (this._noimgSaveTimer) {
+      try { clearTimeout(this._noimgSaveTimer); } catch (e) {}
+      this._noimgSaveTimer = null;
+    }
+    if (this._colorSaveTimer) {
+      try { clearTimeout(this._colorSaveTimer); } catch (e) {}
+      this._colorSaveTimer = null;
+    }
+    if (this._allTimers) {
+      for (const id of this._allTimers) {
+        try { clearTimeout(id); } catch (e) {}
+      }
+      this._allTimers.clear();
+    }
+  }
+
+  // ============================================================
+  // HELPER: attachment WS & konsistensi room/user [L6]
+  // ============================================================
+  _getWsRoom(ws) {
+    return ws?.room || ws?.roomname || ws?._room || null;
+  }
+
+  _getWsUsername(ws) {
+    return ws?.username || ws?._username || null;
+  }
+
   _getAttachment(ws) {
     try {
       return ws?.deserializeAttachment?.() || {};
@@ -321,13 +362,11 @@ export class ChatServer {
     }
   }
 
-  // FIX F6: _withLock backoff acak + guard isDestroyed
-  // FIX H23: cleanup lock jika fn throw (anti deadlock)
   async _withLock(lockMap, key, fn, timeout = C.LOCK_TIMEOUT) {
     try {
       if (!lockMap) return await fn();
       if (this.isDestroyed || this.closing) {
-        try { return await fn(); } catch(e) { throw e; }
+        try { return await fn(); } catch (e) { throw e; }
       }
 
       const token = Symbol('lock_' + key);
@@ -347,12 +386,12 @@ export class ChatServer {
       lockMap.set(key, token);
       try {
         return await fn();
-      } catch(e) {
+      } catch (e) {
         throw e;
       } finally {
         if (lockMap.get(key) === token) lockMap.delete(key);
       }
-    } catch(e) {
+    } catch (e) {
       throw e;
     }
   }
@@ -408,7 +447,7 @@ export class ChatServer {
           }
         }
       }
-    } catch(e) {
+    } catch (e) {
       this._userIndex = new Map();
     }
   }
@@ -417,12 +456,12 @@ export class ChatServer {
     if (!username) return;
     try {
       this._userIndex.set(username, { room, seat, isMulti: isMulti === true });
-    } catch(e) {}
+    } catch (e) {}
   }
 
   _removeUserIndex(username) {
     if (!username) return;
-    try { this._userIndex.delete(username); } catch(e) {}
+    try { this._userIndex.delete(username); } catch (e) {}
   }
 
   _findUserInCacheOnly(username) {
@@ -441,15 +480,14 @@ export class ChatServer {
         }
       }
       return null;
-    } catch(e) {
+    } catch (e) {
       return null;
     }
   }
 
   // ============================================================
-  // NOIMG CACHE
+  // NOIMG CACHE [L4]
   // ============================================================
-  // FIX H18: timeout D1
   async _saveUserNoimgCache() {
     try {
       if (!this.db) return false;
@@ -466,12 +504,25 @@ export class ChatServer {
         'saveNoimgCache'
       );
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
 
-  // FIX H19: timeout D1
+  _scheduleSaveNoimgCache() {
+    if (this.isDestroyed || this.closing) return;
+    if (this._noimgSaveTimer) {
+      clearTimeout(this._noimgSaveTimer);
+      this._noimgSaveTimer = null;
+    }
+    this._noimgSaveTimer = setTimeout(() => {
+      this._noimgSaveTimer = null;
+      if (!this.isDestroyed && !this.closing) {
+        this._saveUserNoimgCache().catch(() => {});
+      }
+    }, C.CACHE_SAVE_DEBOUNCE_MS);
+  }
+
   async _loadUserNoimgCache() {
     try {
       if (!this.db) return false;
@@ -487,7 +538,7 @@ export class ChatServer {
       if (!row?.value) return false;
 
       let obj = null;
-      try { obj = JSON.parse(row.value); } catch(e) {}
+      try { obj = JSON.parse(row.value); } catch (e) {}
       if (!obj || typeof obj !== 'object') return false;
 
       this._userNoimgCache = new Map();
@@ -498,7 +549,7 @@ export class ChatServer {
         }
       }
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -507,28 +558,29 @@ export class ChatServer {
     if (!username) return;
     try {
       const n = parseInt(noimg);
+      const prev = this._userNoimgCache.get(username);
       if (!isNaN(n) && n > 0) {
+        if (prev === n) return;
         this._userNoimgCache.set(username, n);
-      } else {
-        this._userNoimgCache.delete(username);
+        this._scheduleSaveNoimgCache();
+      } else if (this._userNoimgCache.delete(username)) {
+        this._scheduleSaveNoimgCache();
       }
-      this._saveUserNoimgCache().catch(() => {});
-    } catch(e) {}
+    } catch (e) {}
   }
 
   async _deleteUserNoimgCache(username) {
     if (!username) return;
     try {
       if (this._userNoimgCache.delete(username)) {
-        this._saveUserNoimgCache().catch(() => {});
+        this._scheduleSaveNoimgCache();
       }
-    } catch(e) {}
+    } catch (e) {}
   }
 
   // ============================================================
-  // COLOR CACHE
+  // COLOR CACHE [L4]
   // ============================================================
-  // FIX H18: timeout D1
   async _saveUserColorCache() {
     try {
       if (!this.db) return false;
@@ -545,12 +597,25 @@ export class ChatServer {
         'saveColorCache'
       );
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
 
-  // FIX H19: timeout D1
+  _scheduleSaveColorCache() {
+    if (this.isDestroyed || this.closing) return;
+    if (this._colorSaveTimer) {
+      clearTimeout(this._colorSaveTimer);
+      this._colorSaveTimer = null;
+    }
+    this._colorSaveTimer = setTimeout(() => {
+      this._colorSaveTimer = null;
+      if (!this.isDestroyed && !this.closing) {
+        this._saveUserColorCache().catch(() => {});
+      }
+    }, C.CACHE_SAVE_DEBOUNCE_MS);
+  }
+
   async _loadUserColorCache() {
     try {
       if (!this.db) return false;
@@ -566,7 +631,7 @@ export class ChatServer {
       if (!row?.value) return false;
 
       let obj = null;
-      try { obj = JSON.parse(row.value); } catch(e) {}
+      try { obj = JSON.parse(row.value); } catch (e) {}
       if (!obj || typeof obj !== 'object') return false;
 
       this._userColorCache = new Map();
@@ -581,7 +646,7 @@ export class ChatServer {
         }
       }
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -596,7 +661,7 @@ export class ChatServer {
 
       if (!prev) {
         this._userColorCache.set(username, { color: cStr, textColor: tStr });
-        this._saveUserColorCache().catch(() => {});
+        this._scheduleSaveColorCache();
         return;
       }
 
@@ -605,17 +670,17 @@ export class ChatServer {
       }
 
       this._userColorCache.set(username, { color: cStr, textColor: tStr });
-      this._saveUserColorCache().catch(() => {});
-    } catch(e) {}
+      this._scheduleSaveColorCache();
+    } catch (e) {}
   }
 
   async _deleteUserColorCache(username) {
     if (!username) return;
     try {
       if (this._userColorCache.delete(username)) {
-        this._saveUserColorCache().catch(() => {});
+        this._scheduleSaveColorCache();
       }
-    } catch(e) {}
+    } catch (e) {}
   }
 
   async _ensureAlarm() {
@@ -628,15 +693,14 @@ export class ChatServer {
         try {
           const existing = await this.ctx.storage.getAlarm();
           if (existing !== null && existing !== undefined) return;
-        } catch(e) {}
+        } catch (e) {}
       }
 
       const next = Date.now() + C.NUMBER_INTERVAL_MS;
       await this.ctx.storage.setAlarm(next);
-    } catch(e) {}
+    } catch (e) {}
   }
 
-  // FIX F3 + F5: guard isDestroyed/closing + cleanup _joinCooldown
   async alarm() {
     try {
       if (this.isDestroyed || this.closing) return;
@@ -650,7 +714,7 @@ export class ChatServer {
             this._restorePromise,
             new Promise(resolve => setTimeout(resolve, C.CACHE_LOAD_TIMEOUT))
           ]);
-        } catch(e) {}
+        } catch (e) {}
       }
 
       try {
@@ -660,7 +724,7 @@ export class ChatServer {
             this._joinCooldown.delete(u);
           }
         }
-      } catch(e) {}
+      } catch (e) {}
 
       await this._updateNumber();
 
@@ -670,13 +734,13 @@ export class ChatServer {
           for (const ws of (this.wsSet || new Set())) {
             try {
               if (ws && ws.readyState === 1) liveWsList.push(ws);
-            } catch(e) {}
+            } catch (e) {}
           }
           await this._verifyAndCleanupOrphanSeats(liveWsList);
         }
-      } catch(e) {}
+      } catch (e) {}
 
-    } catch(e) {
+    } catch (e) {
       this._handleError('alarm', e);
     } finally {
       if (!this.isDestroyed && !this.closing) {
@@ -685,18 +749,17 @@ export class ChatServer {
             const next = Date.now() + C.NUMBER_INTERVAL_MS;
             await this.ctx.storage.setAlarm(next);
           }
-        } catch(e) {
+        } catch (e) {
           try {
             if (!this.isDestroyed && !this.closing) {
               await this.ctx.storage.setAlarm(Date.now() + 60000);
             }
-          } catch(e2) {}
+          } catch (e2) {}
         }
       }
     }
   }
 
-  // FIX H2: batch broadcast + yield (anti CPU spike)
   async _updateNumber() {
     try {
       if (this.isDestroyed) return;
@@ -738,16 +801,15 @@ export class ChatServer {
           }
         }
 
-      } catch(e) {
+      } catch (e) {
         this._handleError('_updateNumber', e);
       } finally {
         this._isNumberUpdating = false;
         this._numberUpdateStart = null;
       }
-    } catch(e) {}
+    } catch (e) {}
   }
 
-  // FIX H6: guard D1 error (anti retry spam)
   async _ensureHistoryTable(room) {
     try {
       if (!this.db) return false;
@@ -771,14 +833,13 @@ export class ChatServer {
       this._historyTableReady.add(tableName);
       this._historyTableFailed.delete(tableName);
       return true;
-    } catch(e) {
+    } catch (e) {
       this._historyTableFailed.add(K_HISTORY_TABLE(room));
       return false;
     }
   }
 
-  // FIX F11: loop anti timestamp collision
-  // FIX H7: timeout D1
+  // FIX [L3]: hindari loop SELECT berulang per milidetik ke D1
   async _saveHistoryChat(room, chatDataArray) {
     try {
       if (!this.db) return false;
@@ -787,10 +848,10 @@ export class ChatServer {
       const tableOk = await this._ensureHistoryTable(room);
       if (!tableOk) return false;
 
-      const noimg     = chatDataArray[2] ?? 10000;
-      const username  = chatDataArray[3] ?? "";
-      const message   = chatDataArray[4] ?? "";
-      const color     = chatDataArray[5];
+      const noimg = chatDataArray[2] ?? 10000;
+      const username = chatDataArray[3] ?? "";
+      const message = chatDataArray[4] ?? "";
+      const color = chatDataArray[5];
       const textColor = chatDataArray[6];
 
       const javaFormat = [
@@ -802,47 +863,45 @@ export class ChatServer {
         0
       ];
 
-      let timestamp = Date.now();
-
-      try {
-        const tableName = K_HISTORY_TABLE(room);
-        let attempts = 0;
-        while (attempts < C.HISTORY_COLLISION_MAX) {
-          const existing = await _withTimeout(
-            this.db.prepare(
-              `SELECT timestamp FROM ${tableName} WHERE timestamp = ? LIMIT 1`
-            ).bind(timestamp).first(),
-            C.D1_QUERY_TIMEOUT_MS,
-            'checkHistoryCollision'
-          );
-          if (!existing) break;
-          timestamp = timestamp + 1;
-          attempts++;
-        }
-      } catch(e) {}
-
       const tableName = K_HISTORY_TABLE(room);
+      const serialized = JSON.stringify(javaFormat);
+      const maxTries = Math.min(5, C.HISTORY_COLLISION_MAX || 5);
+      let baseTs = Date.now();
 
+      for (let i = 0; i < maxTries; i++) {
+        const ts = baseTs + i;
+        const res = await _withTimeout(
+          this.db.prepare(`
+            INSERT OR IGNORE INTO ${tableName}
+            (timestamp, chat_data)
+            VALUES (?, ?)
+          `).bind(ts, serialized).run(),
+          C.HISTORY_TIMEOUT_MS,
+          'saveHistory'
+        );
+        const changes = res?.meta?.changes ?? 1;
+        if (changes > 0) {
+          return ts;
+        }
+      }
+
+      const fallbackTs = baseTs + maxTries + Math.floor(Math.random() * 50);
       await _withTimeout(
         this.db.prepare(`
           INSERT OR REPLACE INTO ${tableName}
           (timestamp, chat_data)
           VALUES (?, ?)
-        `).bind(
-          timestamp,
-          JSON.stringify(javaFormat)
-        ).run(),
+        `).bind(fallbackTs, serialized).run(),
         C.HISTORY_TIMEOUT_MS,
-        'saveHistory'
+        'saveHistoryFallback'
       );
 
-      return timestamp;
-    } catch(e) {
+      return fallbackTs;
+    } catch (e) {
       return false;
     }
   }
 
-  // FIX H8: timeout D1
   async _loadHistoryChat(room) {
     try {
       if (!this.db) return [];
@@ -867,19 +926,18 @@ export class ChatServer {
 
       return rows.reverse().map(r => {
         let arr = null;
-        try { arr = JSON.parse(r.chat_data); } catch(e) {}
+        try { arr = JSON.parse(r.chat_data); } catch (e) {}
 
         return {
           timestamp: r.timestamp,
           java: Array.isArray(arr) ? arr : [10000, 1, "", "", 1, 0]
         };
       });
-    } catch(e) {
+    } catch (e) {
       return [];
     }
   }
 
-  // FIX H9: timeout D1
   async _checkAndResetHistory(room) {
     try {
       if (!this.db) return false;
@@ -913,7 +971,7 @@ export class ChatServer {
       }
 
       return false;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -962,7 +1020,7 @@ export class ChatServer {
             });
           }
         }
-      } catch(e) {}
+      } catch (e) {}
     }
 
     let numberNext = 1;
@@ -1076,7 +1134,7 @@ export class ChatServer {
               }
             }
           }
-        } catch(e) {}
+        } catch (e) {}
       }
 
       if (colorCacheRaw) {
@@ -1095,7 +1153,7 @@ export class ChatServer {
               }
             }
           }
-        } catch(e) {}
+        } catch (e) {}
       }
 
       const out = new Map();
@@ -1104,20 +1162,19 @@ export class ChatServer {
         parsed.running = raw.runningRaw === "1";
 
         const hasAny = parsed.chatList.length > 0
-                    || parsed.running
-                    || raw.numberRaw !== null
-                    || raw.indexRaw !== null;
+          || parsed.running
+          || raw.numberRaw !== null
+          || raw.indexRaw !== null;
 
         if (hasAny) out.set(room, parsed);
       }
 
       return out;
-    } catch(e) {
+    } catch (e) {
       return new Map();
     }
   }
 
-  // FIX H10: timeout D1 per query
   async _loadMultyFromTable(room) {
     const r = room || DEFAULT_MULTY_ROOM;
     try {
@@ -1134,7 +1191,7 @@ export class ChatServer {
             .bind(K_CHAT(r)).first(),
           C.D1_QUERY_TIMEOUT_MS, 'loadMultyChat'
         );
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         rowNum = await _withTimeout(
@@ -1142,7 +1199,7 @@ export class ChatServer {
             .bind(K_NUMBER(r)).first(),
           C.D1_QUERY_TIMEOUT_MS, 'loadMultyNumber'
         );
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         rowIdx = await _withTimeout(
@@ -1150,7 +1207,7 @@ export class ChatServer {
             .bind(K_INDEX(r)).first(),
           C.D1_QUERY_TIMEOUT_MS, 'loadMultyIndex'
         );
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         rowRunning = await _withTimeout(
@@ -1158,7 +1215,7 @@ export class ChatServer {
             .bind(K_RUNNING(r)).first(),
           C.D1_QUERY_TIMEOUT_MS, 'loadMultyRunning'
         );
-      } catch(e) {}
+      } catch (e) {}
 
       if ((!rowChat || !rowChat.value) && r === DEFAULT_MULTY_ROOM) {
         try {
@@ -1175,7 +1232,7 @@ export class ChatServer {
               `).bind(K_CHAT(r), oldChat.value).run()
             ).catch(() => {});
           }
-        } catch(e) {}
+        } catch (e) {}
       }
 
       if ((!rowNum || !rowNum.value) && r === DEFAULT_MULTY_ROOM) {
@@ -1193,7 +1250,7 @@ export class ChatServer {
               `).bind(K_NUMBER(r), oldNum.value).run()
             ).catch(() => {});
           }
-        } catch(e) {}
+        } catch (e) {}
       }
 
       const parsed = this._parseMultyRow(
@@ -1203,12 +1260,11 @@ export class ChatServer {
       );
       parsed.running = rowRunning?.value === "1";
       return parsed;
-    } catch(e) {
+    } catch (e) {
       return { chatList: [], numberNext: 1, index: 0, running: false };
     }
   }
 
-  // FIX H20: timeout D1
   async _saveMultyChatToTable(room, chatList) {
     const r = room || DEFAULT_MULTY_ROOM;
     try {
@@ -1221,7 +1277,7 @@ export class ChatServer {
         C.D1_WRITE_TIMEOUT_MS, 'saveMultyChat'
       );
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -1238,7 +1294,7 @@ export class ChatServer {
         C.D1_WRITE_TIMEOUT_MS, 'saveMultyNumber'
       );
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -1255,7 +1311,7 @@ export class ChatServer {
         C.D1_WRITE_TIMEOUT_MS, 'saveMultyIndex'
       );
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -1272,7 +1328,7 @@ export class ChatServer {
         C.D1_WRITE_TIMEOUT_MS, 'saveMultyRunning'
       );
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -1287,7 +1343,7 @@ export class ChatServer {
         C.D1_QUERY_TIMEOUT_MS, 'loadMultyRunning'
       );
       return row?.value === "1";
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -1301,7 +1357,7 @@ export class ChatServer {
         C.D1_DELETE_TIMEOUT_MS, 'deleteMultyChat'
       );
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -1312,6 +1368,7 @@ export class ChatServer {
     try {
       if (st.loopTimer) {
         clearTimeout(st.loopTimer);
+        this._allTimers?.delete(st.loopTimer);
         st.loopTimer = null;
       }
 
@@ -1325,11 +1382,11 @@ export class ChatServer {
 
       const delay = this._randMultyDelay();
 
-      st.loopTimer = setTimeout(async () => {
-        if (st.loopTimer) {
-          clearTimeout(st.loopTimer);
+      const timerId = setTimeout(async () => {
+        if (st.loopTimer === timerId) {
           st.loopTimer = null;
         }
+        this._allTimers?.delete(timerId);
 
         if (!st.running || this.closing || this.isDestroyed) return;
 
@@ -1344,7 +1401,7 @@ export class ChatServer {
 
           try {
             await this._nextMultyChat(r);
-          } catch(e) {}
+          } catch (e) {}
         } finally {
           st.tickRunning = false;
         }
@@ -1353,7 +1410,10 @@ export class ChatServer {
           this._startMultyLoop(r);
         }
       }, delay);
-    } catch(e) {}
+
+      st.loopTimer = timerId;
+      this._allTimers?.add(timerId);
+    } catch (e) {}
   }
 
   _stopMultyLoop(room) {
@@ -1362,10 +1422,11 @@ export class ChatServer {
     try {
       if (st.loopTimer) {
         clearTimeout(st.loopTimer);
+        this._allTimers?.delete(st.loopTimer);
         st.loopTimer = null;
       }
       st.tickRunning = false;
-    } catch(e) {}
+    } catch (e) {}
   }
 
   _stopAllMultyLoops() {
@@ -1374,8 +1435,6 @@ export class ChatServer {
     }
   }
 
-  // FIX F15: await saveHistory dengan timeout
-  // FIX H5: hapus double D1 write number (redundan)
   async _nextMultyChat(room) {
     const r = room || DEFAULT_MULTY_ROOM;
     const st = this._getMultyState(r);
@@ -1434,7 +1493,7 @@ export class ChatServer {
             chatTextColor = String(chat.textColor);
           }
         }
-      } catch(e) {}
+      } catch (e) {}
 
       let chatNoimg = 10000;
       try {
@@ -1442,7 +1501,7 @@ export class ChatServer {
         if (cached && cached > 0) {
           chatNoimg = cached;
         }
-      } catch(e) {}
+      } catch (e) {}
 
       if (chatMsg) {
         const chatData = ["chat", r, chatNoimg, username, chatMsg, chatColor, chatTextColor];
@@ -1456,13 +1515,12 @@ export class ChatServer {
             C.MULTY_HISTORY_TIMEOUT_MS,
             'saveHistoryMulty'
           );
-        } catch(e) {}
+        } catch (e) {}
       }
 
       st.numberNext++;
       if (st.numberNext > C.MAX_MULTY_NUMBER) st.numberNext = 1;
 
-      // FIX H5: single save (tidak double)
       this._saveMultyNumberToTable(r, st.numberNext).catch(() => {});
 
       st.index++;
@@ -1486,15 +1544,13 @@ export class ChatServer {
       }
 
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
 
-  // FIX F4: break jika destroy/closing
   async _restoreWithRetry() {
     let attempts = 0;
-    let lastError = null;
 
     try {
       while (attempts < C.MAX_RESTORE_ATTEMPTS) {
@@ -1504,8 +1560,7 @@ export class ChatServer {
           const result = await this._restoreAllState();
           this._restoreAttempts = attempts;
           return result;
-        } catch(e) {
-          lastError = e;
+        } catch (e) {
           this._restoreAttempts = attempts;
 
           if (attempts < C.MAX_RESTORE_ATTEMPTS && !this.isDestroyed && !this.closing) {
@@ -1551,7 +1606,7 @@ export class ChatServer {
           C.D1_QUERY_TIMEOUT_MS,
           'createTable'
         );
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         await _withTimeout(
@@ -1565,35 +1620,7 @@ export class ChatServer {
           C.D1_QUERY_TIMEOUT_MS,
           'createMultyTable'
         );
-      } catch(e) {}
-
-      try {
-        const existingRows = await _withTimeout(
-          this.db.prepare(`SELECT key FROM ${TABLE_MULTY} WHERE key LIKE 'multy_running_%'`).all(),
-          C.D1_QUERY_TIMEOUT_MS,
-          'selectRunning'
-        );
-
-        const existingKeys = new Set(
-          (existingRows?.results || []).map(r => r.key)
-        );
-
-        for (const room of ROOMS) {
-          const key = K_RUNNING(room);
-          if (!existingKeys.has(key)) {
-            try {
-              await _withTimeout(
-                this.db.prepare(`
-                  INSERT OR IGNORE INTO ${TABLE_MULTY} (key, value, updated_at)
-                  VALUES (?, '0', CURRENT_TIMESTAMP)
-                `).bind(key).run(),
-                C.D1_QUERY_TIMEOUT_MS,
-                'insertRunning'
-              );
-            } catch(e) {}
-          }
-        }
-      } catch(e) {}
+      } catch (e) {}
 
       let result;
       try {
@@ -1602,7 +1629,7 @@ export class ChatServer {
           C.D1_QUERY_TIMEOUT_MS,
           'selectAll'
         );
-      } catch(e) {
+      } catch (e) {
         try {
           await _withTimeout(
             this.db.prepare(`
@@ -1620,7 +1647,7 @@ export class ChatServer {
             C.D1_QUERY_TIMEOUT_MS,
             'reselectAll'
           );
-        } catch(e2) {
+        } catch (e2) {
           result = { results: [] };
         }
       }
@@ -1643,7 +1670,7 @@ export class ChatServer {
           let value;
           try {
             value = JSON.parse(row.value);
-          } catch(e) {
+          } catch (e) {
             continue;
           }
 
@@ -1691,7 +1718,7 @@ export class ChatServer {
               roomsData[roomName].point[seatNumber] = value;
             }
           }
-        } catch(e) {
+        } catch (e) {
           continue;
         }
       }
@@ -1705,13 +1732,12 @@ export class ChatServer {
 
       return this._storageCache;
 
-    } catch(e) {
+    } catch (e) {
       this._cacheLoadAttempts = (this._cacheLoadAttempts || 0) + 1;
       throw e;
     }
   }
 
-  // FIX H14: timeout D1
   async _saveSeat(roomName, seatNumber, seatData) {
     if (!this.db) return;
     try {
@@ -1730,7 +1756,7 @@ export class ChatServer {
           .run(),
         C.D1_WRITE_TIMEOUT_MS, 'saveSeat'
       );
-    } catch(e) {}
+    } catch (e) {}
   }
 
   async _savePoint(roomName, seatNumber, pointData) {
@@ -1751,7 +1777,7 @@ export class ChatServer {
           .run(),
         C.D1_WRITE_TIMEOUT_MS, 'savePoint'
       );
-    } catch(e) {}
+    } catch (e) {}
   }
 
   async _saveMute(roomName, muted) {
@@ -1772,7 +1798,7 @@ export class ChatServer {
           .run(),
         C.D1_WRITE_TIMEOUT_MS, 'saveMute'
       );
-    } catch(e) {}
+    } catch (e) {}
   }
 
   async _saveCurrentNumber() {
@@ -1788,10 +1814,9 @@ export class ChatServer {
           .run(),
         C.D1_WRITE_TIMEOUT_MS, 'saveCurrentNumber'
       );
-    } catch(e) {}
+    } catch (e) {}
   }
 
-  // FIX H11: timeout D1
   async _forceDeleteFromD1(username) {
     if (!this.db) return true;
     if (!username) return true;
@@ -1809,7 +1834,7 @@ export class ChatServer {
         `).bind(u).run(),
         C.D1_DELETE_TIMEOUT_MS, 'forceDeleteJson'
       );
-    } catch(e) {
+    } catch (e) {
       try {
         await _withTimeout(
           this.db.prepare(`
@@ -1820,13 +1845,12 @@ export class ChatServer {
           `).bind(`%"namauser":"${u}"%`).run(),
           C.D1_DELETE_TIMEOUT_MS, 'forceDeleteLike'
         );
-      } catch(e2) {}
+      } catch (e2) {}
     }
 
     return true;
   }
 
-  // FIX H13: timeout D1
   async _wipeUserEverywhere(username) {
     if (!username) return 0;
 
@@ -1859,7 +1883,7 @@ export class ChatServer {
           `).bind(username).run(),
           C.D1_DELETE_TIMEOUT_MS, 'wipeUserJson'
         );
-      } catch(e) {
+      } catch (e) {
         try {
           await _withTimeout(
             this.db.prepare(`
@@ -1869,7 +1893,7 @@ export class ChatServer {
             `).bind(`%"namauser":"${username}"%`).run(),
             C.D1_DELETE_TIMEOUT_MS, 'wipeUserLike'
           );
-        } catch(e2) {}
+        } catch (e2) {}
       }
 
       for (const item of removedSeats) {
@@ -1881,7 +1905,7 @@ export class ChatServer {
               .run(),
             C.D1_DELETE_TIMEOUT_MS, 'wipePoint'
           );
-        } catch(e) {}
+        } catch (e) {}
       }
     }
 
@@ -1902,8 +1926,8 @@ export class ChatServer {
     this._removeUserIndex(username);
     this._userNoimgCache.delete(username);
     this._userColorCache.delete(username);
-    this._saveUserNoimgCache().catch(() => {});
-    this._saveUserColorCache().catch(() => {});
+    this._scheduleSaveNoimgCache();
+    this._scheduleSaveColorCache();
 
     try {
       for (const [w, data] of (this.wsActiveMulti || new Map())) {
@@ -1911,16 +1935,15 @@ export class ChatServer {
           this.wsActiveMulti.delete(w);
         }
       }
-    } catch(e) {}
+    } catch (e) {}
 
     for (const roomName of affectedRooms) {
-      try { await this.updateRoomCount(roomName); } catch(e) {}
+      try { await this.updateRoomCount(roomName); } catch (e) {}
     }
 
     return removedSeats.length;
   }
 
-  // FIX H12: timeout D1
   async _lightDeleteAllSeatsForUser(username, options = {}) {
     if (!username) return 0;
 
@@ -1967,7 +1990,7 @@ export class ChatServer {
               `).bind(username).run(),
               C.D1_DELETE_TIMEOUT_MS, 'lightDeleteJson'
             );
-          } catch(e) {
+          } catch (e) {
             try {
               await _withTimeout(
                 this.db.prepare(`
@@ -1978,7 +2001,7 @@ export class ChatServer {
                 `).bind(`%"namauser":"${username}"%`).run(),
                 C.D1_DELETE_TIMEOUT_MS, 'lightDeleteLike'
               );
-            } catch(e2) {}
+            } catch (e2) {}
           }
         } else {
           for (const item of seatsToDelete) {
@@ -1990,7 +2013,7 @@ export class ChatServer {
                   .run(),
                 C.D1_DELETE_TIMEOUT_MS, 'lightDeleteSeatPoint'
               );
-            } catch(e) {}
+            } catch (e) {}
           }
         }
       }
@@ -2015,7 +2038,7 @@ export class ChatServer {
       for (const roomName of affectedRooms) {
         try {
           await this.updateRoomCount(roomName);
-        } catch(e) {}
+        } catch (e) {}
       }
 
       if (removedCount > 0) {
@@ -2023,7 +2046,7 @@ export class ChatServer {
       }
 
       return removedCount;
-    } catch(e) {
+    } catch (e) {
       return 0;
     }
   }
@@ -2038,7 +2061,7 @@ export class ChatServer {
         this._storageCache.roomsData[roomName] = { seat: {}, point: {}, mute: false };
       }
       return this._storageCache.roomsData[roomName];
-    } catch(e) {
+    } catch (e) {
       return { seat: {}, point: {}, mute: false };
     }
   }
@@ -2066,12 +2089,11 @@ export class ChatServer {
         }
       }
       return found;
-    } catch(e) {
+    } catch (e) {
       return [];
     }
   }
 
-  // FIX H16: timeout D1
   async _deleteSeatInRoom(roomName, seatNumber, force = false) {
     return await this._withLock(
       this._roomWriteLocks,
@@ -2096,7 +2118,7 @@ export class ChatServer {
                   .run(),
                 C.D1_DELETE_TIMEOUT_MS, 'deleteSeatPoint'
               );
-            } catch(e) {}
+            } catch (e) {}
           }
 
           if (roomBucket.seat) delete roomBucket.seat[seatNumber];
@@ -2115,7 +2137,7 @@ export class ChatServer {
           }
           await this.updateRoomCount(roomName);
           return true;
-        } catch(e) {
+        } catch (e) {
           return false;
         }
       },
@@ -2123,7 +2145,6 @@ export class ChatServer {
     );
   }
 
-  // FIX H15: timeout D1 delete loop
   async _updateSeatInRoom(roomName, seatNumber, seatData) {
     return await this._withLock(
       this._roomWriteLocks,
@@ -2138,7 +2159,7 @@ export class ChatServer {
             const oldUser = oldSeat?.namauser;
             const oldIsMulti = oldSeat?.isMulti === true;
 
-            try { await this._saveSeat(roomName, seatNumber, null); } catch(e) {}
+            try { await this._saveSeat(roomName, seatNumber, null); } catch (e) {}
 
             if (roomBucket.seat) delete roomBucket.seat[seatNumber];
             if (roomBucket.point) delete roomBucket.point[seatNumber];
@@ -2180,7 +2201,7 @@ export class ChatServer {
                       .run(),
                     C.D1_DELETE_TIMEOUT_MS, 'deleteOtherSeat'
                   );
-                } catch(e) {}
+                } catch (e) {}
               }
 
               delete rBucket.seat[sNum];
@@ -2199,7 +2220,7 @@ export class ChatServer {
             finalSeatData.isMulti = true;
           }
 
-          try { await this._saveSeat(roomName, seatNumber, finalSeatData); } catch(e) {}
+          try { await this._saveSeat(roomName, seatNumber, finalSeatData); } catch (e) {}
 
           if (!roomBucket.seat) roomBucket.seat = {};
           roomBucket.seat[seatNumber] = finalSeatData;
@@ -2213,7 +2234,7 @@ export class ChatServer {
           }
 
           return true;
-        } catch(e) {
+        } catch (e) {
           return false;
         }
       },
@@ -2235,7 +2256,7 @@ export class ChatServer {
       roomBucket.point[seatNumber] = pointData;
       await this._savePoint(roomName, seatNumber, pointData);
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2247,7 +2268,7 @@ export class ChatServer {
       roomBucket.mute = muted;
       await this._saveMute(roomName, muted);
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2256,7 +2277,7 @@ export class ChatServer {
     try {
       await this._ensureCacheInitialized();
       return this._storageCache?.roomsData?.[roomName] || null;
-    } catch(e) {
+    } catch (e) {
       return null;
     }
   }
@@ -2267,7 +2288,7 @@ export class ChatServer {
       const roomBucket = this._storageCache?.roomsData?.[roomName];
       if (!roomBucket || !roomBucket.seat) return null;
       return roomBucket.seat[seatNumber] || null;
-    } catch(e) {
+    } catch (e) {
       return null;
     }
   }
@@ -2284,7 +2305,7 @@ export class ChatServer {
         if (uname && String(uname).trim() !== '') count++;
       }
       return count;
-    } catch(e) {
+    } catch (e) {
       return 0;
     }
   }
@@ -2317,7 +2338,7 @@ export class ChatServer {
       this._setUserIndex(username, result.room, result.seat, result.isMulti);
 
       return result;
-    } catch(e) {
+    } catch (e) {
       return null;
     }
   }
@@ -2332,7 +2353,7 @@ export class ChatServer {
         if (this._cacheLoadingPromise) {
           try {
             await this._cacheLoadingPromise;
-          } catch(e) {}
+          } catch (e) {}
         }
         return this._storageCache || { roomsData: {}, currentNumber: 1 };
       }
@@ -2345,7 +2366,7 @@ export class ChatServer {
               setTimeout(() => reject(new Error('Restore timeout')), C.CACHE_LOAD_TIMEOUT)
             )
           ]);
-        } catch(e) {
+        } catch (e) {
           if (!this._cacheInitialized) {
             this._storageCache = this._storageCache || { roomsData: {}, currentNumber: 1 };
             this._cacheInitialized = true;
@@ -2376,10 +2397,10 @@ export class ChatServer {
 
       try {
         await this._cacheLoadingPromise;
-      } catch(e) {}
+      } catch (e) {}
 
       return this._storageCache || { roomsData: {}, currentNumber: 1 };
-    } catch(e) {
+    } catch (e) {
       return this._storageCache || { roomsData: {}, currentNumber: 1 };
     }
   }
@@ -2410,10 +2431,10 @@ export class ChatServer {
 
       roomBucket.seat[seat] = updatedSeat;
 
-      try { await this._saveSeat(roomName, seat, updatedSeat); } catch(e) {}
+      try { await this._saveSeat(roomName, seat, updatedSeat); } catch (e) {}
 
       return { success: true, data: updatedSeat, room: roomName, seat };
-    } catch(e) {
+    } catch (e) {
       return { success: false, error: e.message };
     }
   }
@@ -2431,7 +2452,7 @@ export class ChatServer {
       this._storageCache.roomsData[roomName].point[seat] = pointData;
       await this._savePoint(roomName, seat, pointData);
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2452,7 +2473,7 @@ export class ChatServer {
       }
       if (!seat) return false;
       return await this._deleteSeatInRoom(roomName, seat, force);
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2462,15 +2483,15 @@ export class ChatServer {
       if (!username) return;
       for (const [wsKey, data] of (this.wsActiveMulti || new Map())) {
         if (data?.username === username && (!keepWs || wsKey !== keepWs)) {
-          try { this.wsActiveMulti.delete(wsKey); } catch(e) {}
+          try { this.wsActiveMulti.delete(wsKey); } catch (e) {}
           const room = data.room || oldRoom;
           if (room) {
             const rc = this.roomClients?.get(room);
-            if (rc) try { rc.delete(wsKey); } catch(e) {}
+            if (rc) try { rc.delete(wsKey); } catch (e) {}
           }
         }
       }
-    } catch(e) {}
+    } catch (e) {}
   }
 
   async _handleJoin(ws, roomName) {
@@ -2508,7 +2529,7 @@ export class ChatServer {
         },
         C.USER_JOIN_LOCK_TIMEOUT
       );
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2532,15 +2553,15 @@ export class ChatServer {
           att.username = username;
           att.seatInfo = { room: roomName, seat: existing.seat };
           this._setAttachment(ws, att);
-        } catch(e) {}
+        } catch (e) {}
 
         const roomClients = this.roomClients.get(roomName);
         if (roomClients && !roomClients.has(ws)) {
-          try { roomClients.add(ws); } catch(e) {}
+          try { roomClients.add(ws); } catch (e) {}
         }
 
         if (wasMulti) {
-          try { this.wsActiveMulti.set(ws, { username, room: roomName }); } catch(e) {}
+          try { this.wsActiveMulti.set(ws, { username, room: roomName }); } catch (e) {}
         }
 
         this.safeSend(ws, ["rooMasuk", existing.seat, roomName]);
@@ -2557,7 +2578,7 @@ export class ChatServer {
           const att = this._getAttachment(ws);
           att.seatInfo = null;
           this._setAttachment(ws, att);
-        } catch(e) {}
+        } catch (e) {}
       }
 
       await this._ensureCacheInitialized();
@@ -2625,20 +2646,20 @@ export class ChatServer {
         att.username = username;
         att.seatInfo = { room: roomName, seat: seat };
         this._setAttachment(ws, att);
-      } catch(e) {}
+      } catch (e) {}
 
       if (wasMulti) {
-        try { this.wsActiveMulti.set(ws, { username, room: roomName }); } catch(e) {}
+        try { this.wsActiveMulti.set(ws, { username, room: roomName }); } catch (e) {}
       }
 
       for (const [otherRoom, clients] of this.roomClients) {
         if (otherRoom !== roomName && clients) {
-          try { clients.delete(ws); } catch(e) {}
+          try { clients.delete(ws); } catch (e) {}
         }
       }
       const roomClients = this.roomClients.get(roomName);
       if (roomClients && !roomClients.has(ws)) {
-        try { roomClients.add(ws); } catch(e) {}
+        try { roomClients.add(ws); } catch (e) {}
       }
 
       const muteStatus = roomBucket.mute || false;
@@ -2657,8 +2678,7 @@ export class ChatServer {
         this.safeSend(ws, ["multyStatus", true, st.index, st.chatList.length, roomName]);
         this.safeSend(ws, ["multyNumber", st.numberNext, roomName]);
         this.safeSend(ws, ["multyRoom", roomName]);
-      }
-      else if (st.chatList.length > 0) {
+      } else if (st.chatList.length > 0) {
         this.safeSend(ws, ["multyStatus", false, st.index, st.chatList.length, roomName]);
         this.safeSend(ws, ["multyNumber", st.numberNext, roomName]);
       }
@@ -2671,23 +2691,22 @@ export class ChatServer {
         att.pendingStateRoom = roomName;
         att.pendingStateUsername = username;
         this._setAttachment(ws, att);
-      } catch(e) {}
+      } catch (e) {}
 
-      setTimeout(async () => {
-        try {
-          if (!ws || ws.readyState !== 1) return;
-          const att = this._getAttachment(ws);
-          if (!att.pendingStateSend) return;
-          att.pendingStateSend = null;
-          att.pendingStateRoom = null;
-          att.pendingStateUsername = null;
-          this._setAttachment(ws, att);
-          await this.sendAllStateTo(ws, roomName, true);
-        } catch(e) {}
+      // FIX [L1]: gunakan _trackTimeout agar terkelola & dibersihkan saat destroy
+      this._trackTimeout(async () => {
+        if (!ws || ws.readyState !== 1) return;
+        const att = this._getAttachment(ws);
+        if (!att.pendingStateSend) return;
+        att.pendingStateSend = null;
+        att.pendingStateRoom = null;
+        att.pendingStateUsername = null;
+        this._setAttachment(ws, att);
+        await this.sendAllStateTo(ws, roomName, true);
       }, 1000);
 
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2702,7 +2721,7 @@ export class ChatServer {
         () => this._handleMultiJoinInternal(ws, multiUsername, multiRoomname),
         C.USER_JOIN_LOCK_TIMEOUT
       );
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2762,7 +2781,7 @@ export class ChatServer {
             await this._setUserNoimgCache(multiUsername, noimg);
           }
         }
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         const st = this._getMultyState(multiRoomname);
@@ -2773,12 +2792,12 @@ export class ChatServer {
           this.broadcast(multiRoomname, ["multyStatus", true, st.index, st.chatList.length, multiRoomname]);
           this.broadcast(multiRoomname, ["multyNumber", st.numberNext, multiRoomname]);
         }
-      } catch(e) {}
+      } catch (e) {}
 
-      try { await this.updateRoomCount(multiRoomname); } catch(e) {}
+      try { await this.updateRoomCount(multiRoomname); } catch (e) {}
 
       return { room: multiRoomname, seat: seat };
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2793,7 +2812,7 @@ export class ChatServer {
         () => this._handleMultiJoin2Internal(ws, multiUsername, multiRoomname),
         C.USER_JOIN_LOCK_TIMEOUT
       );
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -2851,7 +2870,7 @@ export class ChatServer {
             await this._setUserNoimgCache(multiUsername, noimg);
           }
         }
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         const st = this._getMultyState(multiRoomname);
@@ -2862,24 +2881,20 @@ export class ChatServer {
           this.broadcast(multiRoomname, ["multyStatus", true, st.index, st.chatList.length, multiRoomname]);
           this.broadcast(multiRoomname, ["multyNumber", st.numberNext, multiRoomname]);
         }
-      } catch(e) {}
+      } catch (e) {}
 
-      try { await this.updateRoomCount(multiRoomname); } catch(e) {}
+      try { await this.updateRoomCount(multiRoomname); } catch (e) {}
 
       return { room: multiRoomname, seat: seat };
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
 
-  // FIX H1: timeout D1 (forceDelete + lightDelete)
-  // FIX H24: guard isDestroyed di close
   async _cleanupUserCompletely(ws, options = {}) {
     const result = { removedSeats: [] };
 
     if (!ws) return result;
-
-    const skipBroadcast = options.skipBroadcast === true;
 
     let state = _wsCleanupState.get(ws);
     if (!state) {
@@ -2963,7 +2978,7 @@ export class ChatServer {
             }
             if (userIsActuallyMulti) break;
           }
-        } catch(e) {}
+        } catch (e) {}
       }
 
       if (isMulti && !userIsActuallyMulti) {
@@ -3008,7 +3023,6 @@ export class ChatServer {
       const withinGrace = ws._joinedAt && joinedAgo < C.JOIN_CLEANUP_GRACE_MS;
 
       if (username && !stillConnected && !this._isRestoring && !withinGrace) {
-        // FIX H1: timeout D1
         try {
           await _withTimeout(
             this._forceDeleteFromD1(username),
@@ -3049,7 +3063,6 @@ export class ChatServer {
       this._roomCountsCache = null;
       this._roomCountsCacheTime = 0;
 
-      // FIX H24: guard isDestroyed
       if (!this.isDestroyed) {
         try {
           if (ws.readyState === 1) ws.close(1000, "Cleanup");
@@ -3080,7 +3093,7 @@ export class ChatServer {
     } catch (e) {}
   }
 
-  // FIX F7: cap ws._msgQueueLen (anti OOM)
+  // FIX [L2]: pakai _withTimeout agar timer selalu di-clear
   async webSocketMessage(ws, msg) {
     try {
       if (!ws) return;
@@ -3095,12 +3108,11 @@ export class ChatServer {
 
       ws._msgQueueLen++;
       ws._msgQueue = ws._msgQueue
-        .then(() => Promise.race([
+        .then(() => _withTimeout(
           this._webSocketMessageInternal(ws, msg),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('WS message timeout')), C.WS_MSG_TIMEOUT_MS)
-          )
-        ]))
+          C.WS_MSG_TIMEOUT_MS,
+          'WS message'
+        ))
         .catch(e => {
           this._handleError('wsQueue', e);
         })
@@ -3109,7 +3121,7 @@ export class ChatServer {
         });
 
       return ws._msgQueue;
-    } catch(e) {
+    } catch (e) {
       this._handleError('webSocketMessage', e);
     }
   }
@@ -3154,13 +3166,13 @@ export class ChatServer {
               }
             }
           }
-        } catch(e) {}
+        } catch (e) {}
       }
 
       let attachment = null;
       try {
         attachment = ws.deserializeAttachment ? ws.deserializeAttachment() : null;
-      } catch(e) {
+      } catch (e) {
         attachment = null;
       }
 
@@ -3170,7 +3182,7 @@ export class ChatServer {
         if (this._pendingEvents.length >= C.MAX_PENDING_EVENTS) {
           try {
             this.safeSend(ws, ["error", "Server busy"]);
-          } catch(e) {}
+          } catch (e) {}
           return;
         }
 
@@ -3187,10 +3199,10 @@ export class ChatServer {
 
       try {
         await this.handleMessage(ws, msg);
-      } catch(e) {
+      } catch (e) {
         this._handleError('webSocketMessage', e);
       }
-    } catch(e) {
+    } catch (e) {
       this._handleError('webSocketMessage', e);
     }
   }
@@ -3207,9 +3219,10 @@ export class ChatServer {
         while (this._pendingEvents.length > 0 && !this.closing && !this.isDestroyed) {
           if (Date.now() - startTime > C.PENDING_PROCESS_TIMEOUT_MS) {
             if (this._pendingEvents.length > 0 && !this.closing && !this.isDestroyed) {
-              setTimeout(() => {
+              // FIX [L1]: gunakan _trackTimeout
+              this._trackTimeout(() => {
                 if (!this.isDestroyed && !this.closing) {
-                  this._processPendingEvents().catch(() => {});
+                  return this._processPendingEvents().catch(() => {});
                 }
               }, 100);
             }
@@ -3254,14 +3267,14 @@ export class ChatServer {
                     ws._room = evt.attachment.room;
                   }
                 }
-              } catch(e) {}
+              } catch (e) {}
 
               try {
                 await this.handleMessage(ws, evt.message);
-              } catch(e) {
+              } catch (e) {
                 this._handleError('processPendingEvent', e);
               }
-            } catch(e) {
+            } catch (e) {
               this._handleError('processPendingEvent', e);
             }
           }
@@ -3271,7 +3284,7 @@ export class ChatServer {
       } finally {
         this._processingPending = false;
       }
-    } catch(e) {
+    } catch (e) {
       this._handleError('_processPendingEvents', e);
     }
   }
@@ -3292,28 +3305,28 @@ export class ChatServer {
           const item = this._eventQueue.shift();
           try {
             await this.handleMessage(item.ws, item.message);
-          } catch(e) {
+          } catch (e) {
             this._handleError('processQueue', e);
           }
           processed++;
         }
 
         if (this._eventQueue.length > 0 && !this.closing && !this.isDestroyed) {
-          setTimeout(() => {
+          // FIX [L1]: gunakan _trackTimeout
+          this._trackTimeout(() => {
             if (!this.isDestroyed && !this.closing) {
-              this._processEventQueue();
+              return this._processEventQueue();
             }
           }, 10);
         }
       } finally {
         this._processingQueue = false;
       }
-    } catch(e) {
+    } catch (e) {
       this._handleError('_processEventQueue', e);
     }
   }
 
-  // FIX H3: safe stringify
   broadcast(room, msg) {
     try {
       if (this.closing || this.isDestroyed || !room || !msg) return 0;
@@ -3328,17 +3341,17 @@ export class ChatServer {
 
       for (const ws of clients) {
         if (!ws) {
-          try { toRemove.add(ws); } catch(e) {}
+          try { toRemove.add(ws); } catch (e) {}
           continue;
         }
 
         const state = _wsCleanupState.get(ws);
         if (state && state.cleanupDone) {
-          try { toRemove.add(ws); } catch(e) {}
+          try { toRemove.add(ws); } catch (e) {}
           continue;
         }
 
-        let wsRoom = ws.room || ws.roomname || ws._room;
+        let wsRoom = this._getWsRoom(ws);
 
         if (!wsRoom) {
           try {
@@ -3349,14 +3362,14 @@ export class ChatServer {
               ws.roomname = wsRoom;
               ws._room = wsRoom;
             }
-          } catch(e) {}
+          } catch (e) {}
         }
 
         if (!wsRoom) {
           continue;
         }
         if (wsRoom !== room) {
-          try { toRemove.add(ws); } catch(e) {}
+          try { toRemove.add(ws); } catch (e) {}
           continue;
         }
 
@@ -3365,10 +3378,10 @@ export class ChatServer {
             ws.send(msgStr);
             sentCount++;
           } else {
-            try { toRemove.add(ws); } catch(e) {}
+            try { toRemove.add(ws); } catch (e) {}
           }
-        } catch(e) {
-          try { toRemove.add(ws); } catch(e) {}
+        } catch (e) {
+          try { toRemove.add(ws); } catch (e) {}
         }
       }
 
@@ -3376,12 +3389,12 @@ export class ChatServer {
         for (const ws of toRemove) {
           try {
             clients.delete(ws);
-          } catch(e) {}
+          } catch (e) {}
         }
       }
 
       return sentCount;
-    } catch(e) {
+    } catch (e) {
       return 0;
     }
   }
@@ -3396,7 +3409,7 @@ export class ChatServer {
       if (str === null) return false;
       ws.send(str);
       return true;
-    } catch(e) {
+    } catch (e) {
       return false;
     }
   }
@@ -3413,7 +3426,7 @@ export class ChatServer {
       const count = await this._getRoomCount(room);
       this.broadcast(room, ["roomUserCount", room, count]);
       return count;
-    } catch(e) {
+    } catch (e) {
       return 0;
     }
   }
@@ -3426,7 +3439,7 @@ export class ChatServer {
         if (ws.readyState !== 1 || ws._closing || ws._cleaning) {
           return;
         }
-      } catch(e) {
+      } catch (e) {
         return;
       }
 
@@ -3492,11 +3505,11 @@ export class ChatServer {
             this.safeSend(ws, ["allPointsList", room, filteredPoints]);
           }
         }
-      } catch(e) {}
-    } catch(e) {}
+      } catch (e) {}
+    } catch (e) {}
   }
 
-  // FIX H17: timeout D1
+  // FIX [L5]: bersihkan semua kursi yatim tanpa skip 2 dari 3
   async _verifyAndCleanupOrphanSeats(liveWsList) {
     try {
       if (this._isRestoring) return 0;
@@ -3515,12 +3528,12 @@ export class ChatServer {
         try {
           if (!ws || ws.readyState !== 1) continue;
 
-          let uname = ws.username || ws._username;
+          let uname = this._getWsUsername(ws);
           if (!uname) {
             try {
               const att = ws.deserializeAttachment?.();
               if (att?.username) uname = att.username;
-            } catch(e) {}
+            } catch (e) {}
           }
           if (!uname) {
             for (const [user, conns] of (this.userConnections || new Map())) {
@@ -3528,19 +3541,16 @@ export class ChatServer {
             }
           }
           if (uname) liveUsernames.add(uname);
-        } catch(e) {}
+        } catch (e) {}
       }
 
       const orphanSeats = [];
-      let counter = 0;
 
       for (const [roomName, roomBucket] of Object.entries(roomsData)) {
         if (!ROOMS_SET.has(roomName)) continue;
         if (!roomBucket?.seat) continue;
 
         for (const [seatStr, seatData] of Object.entries(roomBucket.seat)) {
-          if (counter++ % 3 !== 0) continue;
-
           if (!seatData?.namauser) continue;
           const seatNum = parseInt(seatStr);
           if (isNaN(seatNum) || seatNum < 1 || seatNum > C.MAX_SEATS) continue;
@@ -3567,7 +3577,7 @@ export class ChatServer {
                   .run(),
                 C.D1_DELETE_TIMEOUT_MS, 'orphanDelete'
               );
-            } catch(e) {}
+            } catch (e) {}
           }
 
           const roomBucket = this._storageCache?.roomsData?.[room];
@@ -3575,18 +3585,15 @@ export class ChatServer {
           if (roomBucket?.point) delete roomBucket.point[seat];
 
           if (username) this._removeUserIndex(username);
-        } catch(e) {}
+        } catch (e) {}
       }
 
       return orphanSeats.length;
-    } catch(e) {
+    } catch (e) {
       return 0;
     }
   }
 
-  // FIX F8: pastikan _cacheInitialized sebelum _processPendingEvents
-  // FIX H4: batch broadcast akhir + yield
-  // FIX H21: getAlarm optional chain aman
   async _restoreAllState() {
     const startTime = Date.now();
     const MAX_RESTORE_TIME = C.RESTORE_TOTAL_TIMEOUT_MS;
@@ -3599,7 +3606,7 @@ export class ChatServer {
       try {
         await _withTimeout(this._loadFromStorage(), 10000, 'loadFromStorage');
         await _withTimeout(this._ensureCacheInitialized(), 10000, 'ensureCache');
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         const allMulty = await _withTimeout(
@@ -3622,13 +3629,13 @@ export class ChatServer {
           st.chatList = chatList;
           st.numberNext = numberNext;
           st.index = (typeof index === 'number' && index >= 0 && index < chatList.length)
-                      ? index
-                      : 0;
+            ? index
+            : 0;
           st.running = running === true;
         }
 
         this._multyRestored = true;
-      } catch(e) {
+      } catch (e) {
         this._multyRestored = false;
       }
 
@@ -3650,14 +3657,14 @@ export class ChatServer {
             }
           }
           if (rebuilt > 0) {
-            this._saveUserNoimgCache().catch(() => {});
+            this._scheduleSaveNoimgCache();
           }
         }
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         await _withTimeout(this._loadUserColorCache(), C.D1_QUERY_TIMEOUT_MS, 'loadColorCache');
-      } catch(e) {}
+      } catch (e) {}
 
       for (const room of ROOMS) {
         if (!this.roomClients.has(room)) {
@@ -3678,7 +3685,7 @@ export class ChatServer {
             } else {
               deadWebSockets.push(ws);
             }
-          } catch(e) {
+          } catch (e) {
             deadWebSockets.push(ws);
           }
         }
@@ -3695,7 +3702,7 @@ export class ChatServer {
               C.RESTORE_WS_TIMEOUT_MS,
               'restoreLiveWs'
             );
-          } catch(e) {}
+          } catch (e) {}
 
           if ((i + 1) % batchSize === 0) {
             await new Promise(resolve => setTimeout(resolve, 0));
@@ -3718,15 +3725,15 @@ export class ChatServer {
                 ws.roomname = room;
                 ws._room = room;
               }
-            } catch(e) {}
+            } catch (e) {}
 
             await _withTimeout(
               this._cleanupUserCompletely(ws, { skipBroadcast: true }),
               C.RESTORE_WS_TIMEOUT_MS,
               'cleanupDeadWs'
             );
-            try { ws.serializeAttachment({}); } catch(e) {}
-          } catch(e) {}
+            try { ws.serializeAttachment({}); } catch (e) {}
+          } catch (e) {}
         }
 
         for (const [user, conns] of this.userConnections) {
@@ -3744,18 +3751,18 @@ export class ChatServer {
             try {
               this.broadcast(room, ["removeKursi", room, seat]);
               affectedRooms.add(room);
-            } catch(e) {}
+            } catch (e) {}
           }
 
           for (const room of affectedRooms) {
             try {
               const count = await this._getRoomCount(room);
               this.broadcast(room, ["roomUserCount", room, count]);
-            } catch(e) {}
+            } catch (e) {}
           }
         }
 
-      } catch(e) {
+      } catch (e) {
 
       } finally {
         this._restoreRemovedSeats = [];
@@ -3764,7 +3771,6 @@ export class ChatServer {
 
       this._rebuildUserIndex();
 
-      // FIX H4: batch broadcast + yield
       {
         let i = 0;
         for (const room of ROOMS) {
@@ -3782,19 +3788,18 @@ export class ChatServer {
       if (!this.isDestroyed) {
         try {
           if (this.ctx && this.ctx.storage && typeof this.ctx.storage.setAlarm === 'function') {
-            // FIX H21: optional chain aman
             let existing = null;
             try {
               const alarmFn = this.ctx.storage.getAlarm;
               if (typeof alarmFn === 'function') {
                 existing = await Promise.resolve(alarmFn.call(this.ctx.storage)).catch(() => null);
               }
-            } catch(e) {}
+            } catch (e) {}
             if (existing === null || existing === undefined) {
               await this.ctx.storage.setAlarm(Date.now() + C.NUMBER_INTERVAL_MS);
             }
           }
-        } catch(e) {}
+        } catch (e) {}
       }
 
       this._restored = true;
@@ -3809,11 +3814,11 @@ export class ChatServer {
 
       try {
         await _withTimeout(this._processPendingEvents(), 5000, 'processPending');
-      } catch(e) {}
+      } catch (e) {}
 
       return true;
 
-    } catch(e) {
+    } catch (e) {
       this._restored = true;
       this._restoreDone = true;
       this._restoreFailed = true;
@@ -3839,36 +3844,35 @@ export class ChatServer {
               if (typeof alarmFn === 'function') {
                 existing = await Promise.resolve(alarmFn.call(this.ctx.storage)).catch(() => null);
               }
-            } catch(e) {}
+            } catch (e) {}
             if (existing === null || existing === undefined) {
               await this.ctx.storage.setAlarm(Date.now() + C.NUMBER_INTERVAL_MS);
             }
           }
-        } catch(e2) {}
+        } catch (e2) {}
       }
 
       try {
         await this._processPendingEvents();
-      } catch(e) {}
+      } catch (e) {}
 
       throw e;
     }
   }
 
-  // FIX F14: validasi anyValid user sebelum anggap multi
   async _restoreLiveWebSocket(ws) {
     try {
       if (!ws) return;
 
       let isAlive = false;
-      try { isAlive = (ws.readyState === 1); } catch(e) { isAlive = false; }
+      try { isAlive = (ws.readyState === 1); } catch (e) { isAlive = false; }
       if (!isAlive) return;
 
-      try { await this._ensureCacheInitialized(); } catch(e) {}
+      try { await this._ensureCacheInitialized(); } catch (e) {}
 
       const attachment = ws.deserializeAttachment?.();
       if (!attachment?.username) {
-        try { ws.close(1000, "No attachment"); } catch(e) {}
+        try { ws.close(1000, "No attachment"); } catch (e) {}
         return;
       }
 
@@ -3931,15 +3935,15 @@ export class ChatServer {
             let conns = this.userConnections?.get(u);
             if (!conns) {
               conns = new Set();
-              try { this.userConnections?.set(u, conns); } catch(e) {}
+              try { this.userConnections?.set(u, conns); } catch (e) {}
             }
             if (!conns.has(ws)) {
-              try { conns.add(ws); } catch(e) {}
+              try { conns.add(ws); } catch (e) {}
             }
           }
 
           if (!this.wsSet?.has(ws)) {
-            try { this.wsSet?.add(ws); } catch(e) {}
+            try { this.wsSet?.add(ws); } catch (e) {}
           }
 
           try {
@@ -3948,12 +3952,12 @@ export class ChatServer {
             att2.multiUsers = multiUsers;
             att2.seatInfo = null;
             this._setAttachment(ws, att2);
-          } catch(e) {}
+          } catch (e) {}
 
           return;
         }
 
-        try { ws.close(1000, "User not found"); } catch(e) {}
+        try { ws.close(1000, "User not found"); } catch (e) {}
         return;
       }
 
@@ -3977,17 +3981,17 @@ export class ChatServer {
 
       const roomClients = this.roomClients?.get(finalRoom);
       if (roomClients && !roomClients.has(ws)) {
-        try { roomClients.add(ws); } catch(e) {}
+        try { roomClients.add(ws); } catch (e) {}
       }
 
       for (const u of multiUsers) {
         let conns = this.userConnections?.get(u);
         if (!conns) {
           conns = new Set();
-          try { this.userConnections?.set(u, conns); } catch(e) {}
+          try { this.userConnections?.set(u, conns); } catch (e) {}
         }
         if (!conns.has(ws)) {
-          try { conns.add(ws); } catch(e) {}
+          try { conns.add(ws); } catch (e) {}
         }
       }
 
@@ -3995,15 +3999,15 @@ export class ChatServer {
         let conns = this.userConnections?.get(finalUser);
         if (!conns) {
           conns = new Set();
-          try { this.userConnections?.set(finalUser, conns); } catch(e) {}
+          try { this.userConnections?.set(finalUser, conns); } catch (e) {}
         }
         if (!conns.has(ws)) {
-          try { conns.add(ws); } catch(e) {}
+          try { conns.add(ws); } catch (e) {}
         }
       }
 
       if (!this.wsSet?.has(ws)) {
-        try { this.wsSet?.add(ws); } catch(e) {}
+        try { this.wsSet?.add(ws); } catch (e) {}
       }
 
       if (finalRoom && finalSeat) {
@@ -4012,7 +4016,7 @@ export class ChatServer {
         if (finalIsMulti) {
           try {
             this.wsActiveMulti?.set(ws, { username: finalUser, room: finalRoom });
-          } catch(e) {}
+          } catch (e) {}
         }
       }
 
@@ -4021,7 +4025,7 @@ export class ChatServer {
         if (st.running && !st.loopTimer) {
           this._startMultyLoop(finalRoom);
         }
-      } catch(e) {}
+      } catch (e) {}
 
       try {
         const att2 = this._getAttachment(ws);
@@ -4029,14 +4033,14 @@ export class ChatServer {
         att2.multiUsers = multiUsers.length > 0 ? multiUsers : [finalUser];
         att2.seatInfo = { room: finalRoom, seat: finalSeat };
         this._setAttachment(ws, att2);
-      } catch(e) {}
-    } catch(e) {}
+      } catch (e) {}
+    } catch (e) {}
   }
 
   async _handleSetId(ws, username, isNewUser) {
     try {
       if (!ws || !username || typeof username !== 'string' || username.length === 0 || this.closing || this.isDestroyed) {
-        try { if (ws?.readyState === 1) ws.close(1000, "Invalid username"); } catch(e) {}
+        try { if (ws?.readyState === 1) ws.close(1000, "Invalid username"); } catch (e) {}
         return;
       }
 
@@ -4056,14 +4060,14 @@ export class ChatServer {
               if (!Array.isArray(att.multiUsers)) att.multiUsers = [];
               if (!att.multiUsers.includes(username)) att.multiUsers.push(username);
               this._setAttachment(ws, att);
-            } catch(e) {}
+            } catch (e) {}
             return { skip: true };
           }
 
           if (this._isRestoring) {
             try {
               this.safeSend(ws, ["needJoinRoom"]);
-            } catch(e) {}
+            } catch (e) {}
             return { skip: true };
           }
 
@@ -4081,7 +4085,7 @@ export class ChatServer {
               }
               if (hasMultiSeat) break;
             }
-          } catch(e) {}
+          } catch (e) {}
 
           if (!hasMultiSeat) {
             await this._lightDeleteAllSeatsForUser(username);
@@ -4112,22 +4116,22 @@ export class ChatServer {
         att.username = username;
         if (!Array.isArray(att.multiUsers)) att.multiUsers = [];
         this._setAttachment(ws, att);
-      } catch(e) {}
+      } catch (e) {}
 
       let connections = this.userConnections?.get(username);
       if (!connections) {
         connections = new Set();
-        try { this.userConnections?.set(username, connections); } catch(e) {}
+        try { this.userConnections?.set(username, connections); } catch (e) {}
       }
-      if (!connections.has(ws)) try { connections.add(ws); } catch(e) {}
-      if (!this.wsSet?.has(ws)) try { this.wsSet?.add(ws); } catch(e) {}
+      if (!connections.has(ws)) try { connections.add(ws); } catch (e) {}
+      if (!this.wsSet?.has(ws)) try { this.wsSet?.add(ws); } catch (e) {}
 
       if (isNewUser) {
         this.safeSend(ws, ["joinroomawal"]);
       } else {
         this.safeSend(ws, ["needJoinRoom"]);
       }
-    } catch(e) {
+    } catch (e) {
       this._handleError('_handleSetId', e);
     }
   }
@@ -4157,7 +4161,7 @@ export class ChatServer {
             this.sendAllStateTo(ws, pendingRoom, true).catch(() => {});
           }
         }
-      } catch(e) {}
+      } catch (e) {}
 
       if (!this._restored && this._restorePromise) {
         try {
@@ -4165,7 +4169,7 @@ export class ChatServer {
             this._restorePromise,
             new Promise(resolve => setTimeout(resolve, C.CACHE_LOAD_TIMEOUT))
           ]);
-        } catch(e) {
+        } catch (e) {
           return;
         }
         if (!this._restored) {
@@ -4177,13 +4181,13 @@ export class ChatServer {
         if (ws.readyState !== 1 || ws._closing || ws._cleaning || this.closing || this.isDestroyed) {
           return;
         }
-      } catch(e) { return; }
+      } catch (e) { return; }
 
       try {
         let str = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
         if (str.length > C.MAX_MESSAGE_SIZE) return;
         let data;
-        try { data = JSON.parse(str); } catch(e) { return; }
+        try { data = JSON.parse(str); } catch (e) { return; }
         if (!Array.isArray(data) || !data.length) return;
         const [evt, ...args] = data;
 
@@ -4197,10 +4201,10 @@ export class ChatServer {
           if (room && !ROOMS_SET.has(room)) return;
         }
         await this._handleEventInternal(ws, [evt, ...args]);
-      } catch(e) {
+      } catch (e) {
         this._handleError('handleMessage', e);
       }
-    } catch(e) {
+    } catch (e) {
       this._handleError('handleMessage', e);
     }
   }
@@ -4211,7 +4215,10 @@ export class ChatServer {
       const [evt, ...args] = data;
       await this._ensureCacheInitialized();
 
-      switch(evt) {
+      const currentUser = this._getWsUsername(ws);
+      const wsRoom = this._getWsRoom(ws);
+
+      switch (evt) {
         case "getCurrentNumber":
           this.safeSend(ws, ["currentNumber", this.currentNumber]);
           for (const room of ROOMS) {
@@ -4255,7 +4262,7 @@ export class ChatServer {
               JSON.stringify(javaJsonObject),
               isEmpty
             ]);
-          } catch(e) {
+          } catch (e) {
             this.safeSend(ws, ["error", "Gagal load history"]);
           }
           break;
@@ -4285,7 +4292,7 @@ export class ChatServer {
             }
 
             if (Array.isArray(st.chatList) && st.chatList.length > 0
-                && typeof st.index === 'number' && st.index >= 0 && st.index < st.chatList.length) {
+              && typeof st.index === 'number' && st.index >= 0 && st.index < st.chatList.length) {
 
               st.running = true;
               this._saveMultyRunningToTable(startRoom, true).catch(() => {});
@@ -4307,8 +4314,8 @@ export class ChatServer {
             st.chatList = chatList;
             st.numberNext = numberNext;
             st.index = (typeof index === 'number' && index >= 0 && index < chatList.length)
-                        ? index
-                        : 0;
+              ? index
+              : 0;
             st.running = true;
 
             this._saveMultyRunningToTable(startRoom, true).catch(() => {});
@@ -4318,7 +4325,7 @@ export class ChatServer {
             this.safeSend(ws, ["multyRoom", startRoom]);
 
             this._startMultyLoop(startRoom);
-          } catch(e) {
+          } catch (e) {
             this._handleError('startMulty', e);
           }
           break;
@@ -4341,7 +4348,7 @@ export class ChatServer {
 
             this.broadcast(stopRoom, ["multyStop", stopRoom]);
             this.safeSend(ws, ["multyStatus", false, st.index, st.chatList.length, stopRoom]);
-          } catch(e) {
+          } catch (e) {
             this._handleError('stopMulty', e);
           }
           break;
@@ -4380,7 +4387,7 @@ export class ChatServer {
             const { chatList } = await this._loadMultyFromTable(room);
             const jsonStr = JSON.stringify(chatList, null, 2);
             this.safeSend(ws, ["multyChatData", jsonStr, chatList.length, room]);
-          } catch(e) {
+          } catch (e) {
             this.safeSend(ws, ["error", "Gagal load JSON"]);
           }
           break;
@@ -4432,7 +4439,7 @@ export class ChatServer {
 
             this.safeSend(ws, ["multyChatReloaded", valid.length, room]);
             this.broadcast(room, ["multyDataUpdated", room, valid.length, st.numberNext]);
-          } catch(e) {
+          } catch (e) {
             this.safeSend(ws, ["error", "Gagal simpan JSON"]);
           }
           break;
@@ -4447,7 +4454,7 @@ export class ChatServer {
             }
             const { numberNext } = await this._loadMultyFromTable(room);
             this.safeSend(ws, ["multyNumberData", numberNext, room]);
-          } catch(e) {
+          } catch (e) {
             this.safeSend(ws, ["error", "Gagal load number"]);
           }
           break;
@@ -4477,7 +4484,7 @@ export class ChatServer {
 
             this.safeSend(ws, ["multyNumberSaved", newNum, room]);
             this.broadcast(room, ["multyNumber", newNum, room]);
-          } catch(e) {
+          } catch (e) {
             this.safeSend(ws, ["error", "Gagal simpan number"]);
           }
           break;
@@ -4535,7 +4542,7 @@ export class ChatServer {
 
             this.safeSend(ws, ["multyDataSaved", room, results]);
             this.broadcast(room, ["multyDataUpdated", room, results.chat || 0, results.number || 0]);
-          } catch(e) {
+          } catch (e) {
             this.safeSend(ws, ["error", "Gagal simpan data"]);
           }
           break;
@@ -4550,8 +4557,8 @@ export class ChatServer {
           const { room, seat } = result;
           let connections = this.userConnections?.get(multiUsername);
           if (!connections) connections = new Set();
-          if (!connections.has(ws)) try { connections.add(ws); } catch(e) {}
-          try { this.userConnections?.set(multiUsername, connections); } catch(e) {}
+          if (!connections.has(ws)) try { connections.add(ws); } catch (e) {}
+          try { this.userConnections?.set(multiUsername, connections); } catch (e) {}
 
           this._addMultiUserToAttachment(ws, multiUsername);
           try {
@@ -4559,19 +4566,19 @@ export class ChatServer {
             att2.username = multiUsername;
             att2.seatInfo = { room: room, seat: seat };
             this._setAttachment(ws, att2);
-          } catch(e) {}
+          } catch (e) {}
 
           ws._username = multiUsername;
           ws._room = room;
           ws._joinedAt = Date.now();
-          try { this.wsActiveMulti?.set(ws, { username: multiUsername, room: room }); } catch(e) {}
+          try { this.wsActiveMulti?.set(ws, { username: multiUsername, room: room }); } catch (e) {}
           for (const [otherRoom, clients] of (this.roomClients || new Map())) {
             if (otherRoom !== room && clients) {
-              try { clients.delete(ws); } catch(e) {}
+              try { clients.delete(ws); } catch (e) {}
             }
           }
           const roomClients = this.roomClients?.get(room);
-          if (roomClients && !roomClients.has(ws)) try { roomClients.add(ws); } catch(e) {}
+          if (roomClients && !roomClients.has(ws)) try { roomClients.add(ws); } catch (e) {}
           this.safeSend(ws, ["rooMasukMulti", seat, room]);
           await this.updateRoomCount(room);
           break;
@@ -4597,8 +4604,8 @@ export class ChatServer {
 
           let connections = this.userConnections?.get(multiUsername2);
           if (!connections) connections = new Set();
-          if (!connections.has(ws)) try { connections.add(ws); } catch(e) {}
-          try { this.userConnections?.set(multiUsername2, connections); } catch(e) {}
+          if (!connections.has(ws)) try { connections.add(ws); } catch (e) {}
+          try { this.userConnections?.set(multiUsername2, connections); } catch (e) {}
 
           this._addMultiUserToAttachment(ws, multiUsername2);
           try {
@@ -4606,17 +4613,17 @@ export class ChatServer {
             att2.username = multiUsername2;
             att2.seatInfo = { room: room, seat: seat };
             this._setAttachment(ws, att2);
-          } catch(e) {}
+          } catch (e) {}
 
           for (const [otherRoom, clients] of (this.roomClients || new Map())) {
             if (otherRoom !== room && clients) {
-              try { clients.delete(ws); } catch(e) {}
+              try { clients.delete(ws); } catch (e) {}
             }
           }
           const roomClients = this.roomClients?.get(room);
-          if (roomClients && !roomClients.has(ws)) try { roomClients.add(ws); } catch(e) {}
+          if (roomClients && !roomClients.has(ws)) try { roomClients.add(ws); } catch (e) {}
 
-          if (!this.wsSet?.has(ws)) try { this.wsSet?.add(ws); } catch(e) {}
+          if (!this.wsSet?.has(ws)) try { this.wsSet?.add(ws); } catch (e) {}
 
           this.safeSend(ws, ["rooMasukMulti2", seat, room]);
           await this.updateRoomCount(room);
@@ -4663,7 +4670,7 @@ export class ChatServer {
               }
             }
             this._setAttachment(ws, att2);
-          } catch(e) {}
+          } catch (e) {}
           break;
         }
 
@@ -4707,7 +4714,7 @@ export class ChatServer {
               }
             }
             this._setAttachment(ws, att2);
-          } catch(e) {}
+          } catch (e) {}
           break;
         }
 
@@ -4782,7 +4789,7 @@ export class ChatServer {
           if (!kursiRoom || !ROOMS_SET.has(kursiRoom)) break;
           if (typeof kursiSeat !== 'number' || kursiSeat < 1 || kursiSeat > C.MAX_SEATS) break;
 
-          const currentUser = ws.username || ws._username || kursiName || "";
+          const activeUser = currentUser || kursiName || "";
 
           let isMultiVal = false;
           try {
@@ -4792,7 +4799,7 @@ export class ChatServer {
               const existingSeat = this._storageCache?.roomsData?.[kursiRoom]?.seat?.[kursiSeat];
               if (existingSeat?.isMulti === true) isMultiVal = true;
             }
-          } catch(e) {}
+          } catch (e) {}
 
           try {
             await this._withLock(
@@ -4800,7 +4807,7 @@ export class ChatServer {
               `kursi_${kursiRoom}_${kursiSeat}`,
               async () => {
                 const updateData = {
-                  namauser: currentUser,
+                  namauser: activeUser,
                   isMulti: isMultiVal,
                   noimageUrl: kursiNoimg,
                   color: kursiColor,
@@ -4824,7 +4831,7 @@ export class ChatServer {
               },
               C.LOCK_TIMEOUT
             );
-          } catch(e) {}
+          } catch (e) {}
           break;
         }
 
@@ -4833,7 +4840,6 @@ export class ChatServer {
           if (!chatMsg || !ROOMS_SET.has(chatRoom)) break;
           const found = await this._findUserInAnyRoom(chatUser);
           if (!found || found.room !== chatRoom) break;
-          const wsRoom = ws.room || ws.roomname;
           if (wsRoom !== chatRoom) break;
 
           if (found.isMulti === true) {
@@ -4854,7 +4860,6 @@ export class ChatServer {
           if (!pointRoom || typeof pointSeat !== 'number') break;
           if (!ROOMS_SET.has(pointRoom)) break;
 
-          const currentUser = ws.username || ws._username;
           if (!currentUser) break;
 
           const updated = await this._updatePointDirect(
@@ -4875,13 +4880,13 @@ export class ChatServer {
             const roomBucket = await this._getRoomBucket(giftRoom);
             let senderFound = false;
             let receiverFound = false;
-            for (const [seat, data] of Object.entries(roomBucket.seat || {})) {
+            for (const [, data] of Object.entries(roomBucket.seat || {})) {
               if (data?.namauser === giftSender) senderFound = true;
               if (data?.namauser === giftReceiver) receiverFound = true;
               if (senderFound && receiverFound) break;
             }
             if (!senderFound || !receiverFound) break;
-            if ((ws.room || ws.roomname) !== giftRoom) break;
+            if (wsRoom !== giftRoom) break;
             this.broadcast(giftRoom, ["gift", giftRoom, giftSender, giftReceiver, giftGiftName, Date.now()]);
           }
           break;
@@ -4892,7 +4897,7 @@ export class ChatServer {
           if (rollRoom && ROOMS_SET.has(rollRoom)) {
             const found = await this._findUserInAnyRoom(rollUser);
             if (!found || found.room !== rollRoom) break;
-            if ((ws.room || ws.roomname) !== rollRoom) break;
+            if (wsRoom !== rollRoom) break;
             this.broadcast(rollRoom, ["rollangakBroadcast", rollRoom, rollUser, rollAngka]);
           }
           break;
@@ -4900,7 +4905,6 @@ export class ChatServer {
 
         case "removeKursiAndPoint": {
           const [removeRoom, removeSeat] = args;
-          const currentUser = ws.username || ws._username;
           if (!currentUser) break;
           const found = await this._findUserInAnyRoom(currentUser);
           if (!found || found.room !== removeRoom) break;
@@ -4918,7 +4922,6 @@ export class ChatServer {
         case "setMuteType": {
           const [muteVal, muteRoom] = args;
           if (!muteRoom || !ROOMS_SET.has(muteRoom)) break;
-          const currentUser = ws.username || ws._username;
           if (!currentUser) break;
           const found = await this._findUserInAnyRoom(currentUser);
           if (!found || found.room !== muteRoom) break;
@@ -4958,7 +4961,7 @@ export class ChatServer {
                 }
               }
             }
-          } catch(e) {}
+          } catch (e) {}
           break;
         }
 
@@ -4993,9 +4996,9 @@ export class ChatServer {
           const roomsData = this._storageCache?.roomsData || {};
 
           const userMap = new Map();
-          for (const [roomName, roomBucket] of Object.entries(roomsData)) {
+          for (const [, roomBucket] of Object.entries(roomsData)) {
             if (!roomBucket?.seat) continue;
-            for (const [seat, data] of Object.entries(roomBucket.seat)) {
+            for (const [, data] of Object.entries(roomBucket.seat)) {
               const username = data?.namauser;
               if (!username || String(username).trim() === '') continue;
 
@@ -5081,7 +5084,6 @@ export class ChatServer {
 
         case "isInRoom": {
           let isInRoom = false;
-          const currentUser = ws.username || ws._username;
           if (currentUser) {
             const found = await this._findUserInAnyRoom(currentUser);
             if (found) {
@@ -5117,8 +5119,8 @@ export class ChatServer {
                   this._userNoimgCache.delete(u);
                   this._userColorCache.delete(u);
                 }
-                this._saveUserNoimgCache().catch(() => {});
-                this._saveUserColorCache().catch(() => {});
+                this._scheduleSaveNoimgCache();
+                this._scheduleSaveColorCache();
               }
 
               if (this.db) {
@@ -5130,7 +5132,7 @@ export class ChatServer {
                       .run(),
                     C.D1_DELETE_TIMEOUT_MS, 'resetRoom'
                   );
-                } catch(e) {}
+                } catch (e) {}
               }
               this.broadcast(resetRoomName, ["resetRoom", resetRoomName]);
               await this.updateRoomCount(resetRoomName);
@@ -5142,7 +5144,6 @@ export class ChatServer {
         case "modwarning": {
           const modRoom = args[0];
           if (modRoom && ROOMS_SET.has(modRoom)) {
-            const currentUser = ws.username || ws._username;
             if (!currentUser) break;
             const found = await this._findUserInAnyRoom(currentUser);
             if (!found || found.room !== modRoom) break;
@@ -5154,13 +5155,11 @@ export class ChatServer {
         default:
           break;
       }
-    } catch(e) {
+    } catch (e) {
       this._handleError('_handleEventInternal', e);
     }
   }
 
-  // FIX F9: getAlarm optional chain aman
-  // FIX H22: guard isDestroyed tambahan
   async fetch(req) {
     try {
       if (!this._restored && !this._restorePromise) {
@@ -5212,7 +5211,7 @@ export class ChatServer {
               setTimeout(() => reject(new Error('Restore timeout')), C.CACHE_LOAD_TIMEOUT)
             )
           ]);
-        } catch(e) {
+        } catch (e) {
           if (!this._cacheInitialized) {
             this._storageCache = this._storageCache || { roomsData: {}, currentNumber: 1 };
             this._cacheInitialized = true;
@@ -5271,7 +5270,7 @@ export class ChatServer {
               const val = await Promise.resolve(alarmFn.call(this.ctx.storage)).catch(() => null);
               alarmActive = !!val;
             }
-          } catch(e) {}
+          } catch (e) {}
 
           return new Response(JSON.stringify({
             currentNumber: this.currentNumber,
@@ -5306,7 +5305,7 @@ export class ChatServer {
         const pair = new WebSocketPair();
         const [client, server] = [pair[0], pair[1]];
         try { this.ctx?.acceptWebSocket(server); }
-        catch(e) { return new Response("WebSocket acceptance failed", { status: 500 }); }
+        catch (e) { return new Response("WebSocket acceptance failed", { status: 500 }); }
 
         server.username = null;
         server.room = null;
@@ -5319,16 +5318,16 @@ export class ChatServer {
         server._wsId = Date.now() + Math.random();
         server._createdAt = Date.now();
         server._msgQueueLen = 0;
-        try { server.serializeAttachment({ multiUsers: [] }); } catch(e) {}
+        try { server.serializeAttachment({ multiUsers: [] }); } catch (e) {}
 
         try {
           _wsCleanupState.set(server, { cleanupDone: false, cleaning: false });
-        } catch(e) {}
+        } catch (e) {}
 
-        if (!this.wsSet?.has(server)) try { this.wsSet?.add(server); } catch(e) {}
+        if (!this.wsSet?.has(server)) try { this.wsSet?.add(server); } catch (e) {}
 
         return new Response(null, { status: 101, webSocket: client });
-      } catch(e) {
+      } catch (e) {
         if (e?.overloaded || e?.retryable) {
           return new Response("Overloaded", {
             status: 503,
@@ -5338,7 +5337,7 @@ export class ChatServer {
         this._handleError('fetch', e);
         return new Response("Internal Server Error", { status: 500 });
       }
-    } catch(e) {
+    } catch (e) {
       if (e?.overloaded || e?.retryable) {
         return new Response("Overloaded", {
           status: 503,
@@ -5366,16 +5365,17 @@ export class ChatServer {
         this._circuitOpen = true;
         this._lastResetTime = now;
       }
-    } catch(e) {}
+    } catch (e) {}
   }
 
-  // FIX F2: isDestroyed = true di AWAL (anti race)
+  // FIX [L1]: bersihkan semua timer aktif saat destroy
   async destroy() {
     if (this.isDestroyed) return;
     this.isDestroyed = true;
     this.closing = true;
 
     this._stopAllMultyLoops();
+    this._clearAllTimers();
 
     const wsCopy = Array.from(this.wsSet || new Set());
     for (const ws of wsCopy) {
@@ -5385,7 +5385,7 @@ export class ChatServer {
       if (isMulti) {
         try { this.wsSet?.delete(ws); } catch (e) {}
         try { this.wsActiveMulti?.delete(ws); } catch (e) {}
-        const room = ws.room || ws.roomname;
+        const room = this._getWsRoom(ws);
         if (room) {
           const rc = this.roomClients?.get(room);
           if (rc) try { rc.delete(ws); } catch (e) {}
