@@ -1,7 +1,9 @@
 // ============================================================
 // GAME-SERVER.JS
-// VERSION: 17.0.3 - GLOBAL GAME CONTROL FLAG
+// VERSION: 17.0.4 - DURATION & TIMER OPTIMIZATION
 // ✅ NEW: GAME_ENABLED flag (true/false) untuk enable/disable semua game
+// ✅ FIX: fetch() tidak memanggil _restoreAllState() ganda saat gagal/timeout
+// ✅ FIX: _startRegistration & _startDrawCountdown pakai milestone setTimeout
 // ✅ FIX: _evaluateRound reset flag di finally
 // ✅ FIX: D1 call timeout guard + per-room rate limit
 // ✅ FIX: _markPlayerLeft tidak stuck evaluationLocked
@@ -79,7 +81,6 @@ const CONSTANTS = {
 const QUIZ_SCHEDULE = {
   SESSIONS: [
     { start: "01:00", end: "02:00" },
-    
     { start: "22:00", end: "23:00" }
   ],
   TIMEZONE_OFFSET: 8,
@@ -1084,22 +1085,20 @@ export class GameServer {
   }
 
   // ============================================================
-  // FETCH
+  // FETCH — ✅ FIX: tidak memanggil _restoreAllState() ganda
   // ============================================================
 
   async fetch(req) {
     try {
       if (this.closing || this.isDestroyed) return new Response("Shutting down", { status: 503 });
 
-      if (!this._restoreDone) {
+      if (!this._restoreDone && this._restorePromise) {
         try {
           await Promise.race([
             this._restorePromise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000))
           ]);
-        } catch(e) {
-          try { await this._restoreAllState(); } catch(e2) {}
-        }
+        } catch(e) {}
       }
 
       if (this._circuitOpen) {
@@ -1460,7 +1459,6 @@ export class GameServer {
 
   _startDiceGameIfNotStarted() {
     try {
-      // ✅ GUARD: GAME_ENABLED
       if (!GAME_ENABLED) return;
 
       if (this._diceGameStarted) return;
@@ -1480,7 +1478,6 @@ export class GameServer {
 
   _startDiceFast() {
     try {
-      // ✅ GUARD: GAME_ENABLED
       if (!GAME_ENABLED) {
         this._diceLock = false;
         this._isShowingDice = false;
@@ -1807,7 +1804,6 @@ export class GameServer {
 
   async submitDiceAnswer(ws, username, guess) {
     try {
-      // ✅ GUARD: GAME_ENABLED
       if (!GAME_ENABLED) {
         this.safeSend(ws, ["diceError", GAME_DISABLED_MESSAGE]);
         return;
@@ -1973,7 +1969,6 @@ export class GameServer {
         break;
       case 'dice_session_start':
       case 'dice_session_start_immediate':
-        // ✅ GUARD: GAME_ENABLED
         if (!GAME_ENABLED) {
           this.broadcast(CONSTANTS.DICE_ROOM, ["diceNotification", "Dice game disabled"]);
           break;
@@ -2035,6 +2030,10 @@ export class GameServer {
 
   _clearTimer(timer) {
     if (timer) {
+      if (Array.isArray(timer)) {
+        for (const t of timer) this._clearTimer(t);
+        return;
+      }
       if (typeof timer === 'object' && timer._destroyed) return;
       try { clearTimeout(timer); } catch(e) {}
       try { clearInterval(timer); } catch(e) {}
@@ -2078,7 +2077,7 @@ export class GameServer {
   }
 
   // ============================================================
-  // EVENT DISPATCHER (TIDAK BERUBAH — semua event sama)
+  // EVENT DISPATCHER
   // ============================================================
 
   async _handleEventInternal(ws, data) {
@@ -2446,7 +2445,6 @@ export class GameServer {
 
   async startGameWithRecording(ws, room, bet, username) {
     try {
-      // ✅ GUARD: GAME_ENABLED
       if (!GAME_ENABLED) {
         this.safeSend(ws, ["gameLowCardError", GAME_DISABLED_MESSAGE]);
         return;
@@ -2578,7 +2576,6 @@ export class GameServer {
 
   async startGame(ws, bet, username) {
     try {
-      // ✅ GUARD: GAME_ENABLED
       if (!GAME_ENABLED) {
         this.safeSend(ws, ["gameLowCardError", GAME_DISABLED_MESSAGE]);
         return;
@@ -2655,29 +2652,48 @@ export class GameServer {
     } catch(e) {}
   }
 
+  // ✅ FIX: milestone setTimeout menggantikan setInterval 1 detik
   _startRegistration(room, game) {
     try {
       if (!this._isGameActuallyRunning(game) || !game.registrationOpen) return;
       if (game._registrationTimer) { this._clearTimer(game._registrationTimer); game._registrationTimer = null; }
-      let timeLeft = 20;
-      const timer = this._trackRoomTimer(room, setInterval(() => {
+
+      const timers = [];
+      const milestones = [
+        { delayMs: 5000, msg: "15s" },
+        { delayMs: 10000, msg: "10s" },
+        { delayMs: 15000, msg: "5s" }
+      ];
+
+      for (const m of milestones) {
+        const t = this._trackRoomTimer(room, setTimeout(() => {
+          try {
+            if (!this._isGameActuallyRunning(game) || !game.registrationOpen) return;
+            this.broadcast(room, ["gameLowCardTimeLeft", m.msg]);
+          } catch(e) {}
+        }, m.delayMs));
+        timers.push(t);
+      }
+
+      const endTimer = this._trackRoomTimer(room, setTimeout(() => {
         try {
-          if (!this._isGameActuallyRunning(game) || !game.registrationOpen || timeLeft < 0) {
-            this._clearTimer(timer);
-            if (game._registrationTimer === timer) game._registrationTimer = null;
-            return;
-          }
-          if (timeLeft === 15 || timeLeft === 10 || timeLeft === 5) this.broadcast(room, ["gameLowCardTimeLeft", `${timeLeft}s`]);
-          if (timeLeft === 0) {
-            this._clearTimer(timer);
+          if (game._registrationTimer) {
+            this._clearTimer(game._registrationTimer);
             game._registrationTimer = null;
-            this.broadcast(room, ["gameLowCardTimeLeft", "TIME UP"]);
-            this._closeRegistration(room, game);
           }
-          timeLeft--;
-        } catch(e) { this._clearTimer(timer); if (game._registrationTimer === timer) game._registrationTimer = null; }
-      }, 1000));
-      game._registrationTimer = timer;
+          if (!this._isGameActuallyRunning(game) || !game.registrationOpen) return;
+          this.broadcast(room, ["gameLowCardTimeLeft", "TIME UP"]);
+          this._closeRegistration(room, game);
+        } catch(e) {
+          if (game._registrationTimer) {
+            this._clearTimer(game._registrationTimer);
+            game._registrationTimer = null;
+          }
+        }
+      }, CONSTANTS.REGISTRATION_TIME_MS || 20000));
+      timers.push(endTimer);
+
+      game._registrationTimer = timers;
     } catch(e) {}
   }
 
@@ -2770,29 +2786,48 @@ export class GameServer {
     } catch(e) {}
   }
 
+  // ✅ FIX: milestone setTimeout menggantikan setInterval 1 detik
   _startDrawCountdown(room, game) {
     try {
       if (!this._isGameActuallyRunning(game)) return;
       if (game._drawTimer) { this._clearTimer(game._drawTimer); game._drawTimer = null; }
-      let timeLeft = 20;
-      const timer = this._trackRoomTimer(room, setInterval(() => {
+
+      const timers = [];
+      const milestones = [
+        { delayMs: 5000, msg: "15s" },
+        { delayMs: 10000, msg: "10s" },
+        { delayMs: 15000, msg: "5s" }
+      ];
+
+      for (const m of milestones) {
+        const t = this._trackRoomTimer(room, setTimeout(() => {
+          try {
+            if (!this._isGameActuallyRunning(game) || game.drawTimeExpired) return;
+            this.broadcast(room, ["gameLowCardTimeLeft", m.msg]);
+          } catch(e) {}
+        }, m.delayMs));
+        timers.push(t);
+      }
+
+      const endTimer = this._trackRoomTimer(room, setTimeout(() => {
         try {
-          if (!this._isGameActuallyRunning(game) || game.drawTimeExpired || timeLeft < 0) {
-            this._clearTimer(timer);
-            if (game._drawTimer === timer) game._drawTimer = null;
-            return;
-          }
-          if (timeLeft === 15 || timeLeft === 10 || timeLeft === 5) this.broadcast(room, ["gameLowCardTimeLeft", `${timeLeft}s`]);
-          if (timeLeft === 0) {
-            this._clearTimer(timer);
+          if (game._drawTimer) {
+            this._clearTimer(game._drawTimer);
             game._drawTimer = null;
-            this.broadcast(room, ["gameLowCardTimeLeft", "TIME UP"]);
-            this._closeDrawPhase(room, game);
           }
-          timeLeft--;
-        } catch(e) { this._clearTimer(timer); if (game._drawTimer === timer) game._drawTimer = null; }
-      }, 1000));
-      game._drawTimer = timer;
+          if (!this._isGameActuallyRunning(game) || game.drawTimeExpired) return;
+          this.broadcast(room, ["gameLowCardTimeLeft", "TIME UP"]);
+          this._closeDrawPhase(room, game);
+        } catch(e) {
+          if (game._drawTimer) {
+            this._clearTimer(game._drawTimer);
+            game._drawTimer = null;
+          }
+        }
+      }, CONSTANTS.DRAW_TIME_MS || 20000));
+      timers.push(endTimer);
+
+      game._drawTimer = timers;
     } catch(e) {}
   }
 
@@ -2835,15 +2870,15 @@ export class GameServer {
         game.evaluationLocked = true;
         this.broadcast(room, ["gameLowCardWait", "wait results"]);
         if (game._evalTimer) { this._clearTimer(game._evalTimer); game._evalTimer = null; }
-        const evalTimer = this._trackRoomTimer(room, setTimeout(() => { 
-          try { 
+        const evalTimer = this._trackRoomTimer(room, setTimeout(() => {
+          try {
             const currentGame = this.activeGames.get(room);
             if (currentGame === game && currentGame._isActive && !currentGame._gameEnded) {
-              this._evaluateRound(room, game); 
+              this._evaluateRound(room, game);
             } else if (currentGame === game) {
               game.evaluationLocked = false;
             }
-          } catch(e) { if (game) game.evaluationLocked = false; } 
+          } catch(e) { if (game) game.evaluationLocked = false; }
         }, CONSTANTS.EVALUATION_DELAY_MS));
         game._evalTimer = evalTimer;
       }
@@ -2887,7 +2922,7 @@ export class GameServer {
   }
 
   // ============================================================
-  // _evaluateRound — FIXED dengan finally reset
+  // _evaluateRound
   // ============================================================
 
   async _evaluateRound(room, game) {
@@ -3048,7 +3083,6 @@ export class GameServer {
 
   async joinGame(ws, username) {
     try {
-      // ✅ GUARD: GAME_ENABLED
       if (!GAME_ENABLED) {
         this.safeSend(ws, ["gameLowCardError", GAME_DISABLED_MESSAGE]);
         return;
@@ -3141,7 +3175,6 @@ export class GameServer {
 
   async submitNumber(ws, number, tanda, username) {
     try {
-      // ✅ GUARD: GAME_ENABLED
       if (!GAME_ENABLED) {
         this.safeSend(ws, ["gameLowCardError", GAME_DISABLED_MESSAGE]);
         return;
