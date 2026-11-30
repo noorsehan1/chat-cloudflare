@@ -1,6 +1,5 @@
-Berikut kode lengkap `chat-server.js` dengan perbaikan untuk mengurangi risiko crash, timeout, race condition, serta pemutusan koneksi akibat circuit breaker yang terlalu sensitif:
 
-```javascript
+
 // ==================== CHAT-SERVER.JS ====================
 // VERSION: 4.6.2-STABILITY-HARDENED
 // - Mempertahankan seluruh fitur & protokol pesan v4.6.1
