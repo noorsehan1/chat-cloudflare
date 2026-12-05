@@ -39,7 +39,6 @@ const C = {
   HISTORY_LIMIT: 100,
   HISTORY_MAX_AGE_MS: 3 * 60 * 60 * 1000,
   ORPHAN_CLEANUP_GRACE_MS: 60000,
-  JOIN_CLEANUP_GRACE_MS: 5000,
   ORPHAN_WS_MIN_AGE_MS: 60000,
   // RESTORE FIX
   D1_QUERY_TIMEOUT_MS: 5000,
@@ -60,6 +59,8 @@ const C = {
   MULTY_HISTORY_TIMEOUT_MS: 3000,
   // FIX v4.6.1
   CACHE_SAVE_DEBOUNCE_MS: 250,
+  // Realtime point persistence debounce
+  POINT_SAVE_DEBOUNCE_MS: 180,
 };
 
 const ROOMS = [
@@ -180,6 +181,9 @@ export class ChatServer {
       this._lastErrorReset = Date.now();
       this._reconnectAttempts = new Map();
       this._allTimers = new Set();
+      this._pointSaveTimers = new Map();
+      this._pendingPointSaves = new Map();
+      this._pointSaveChains = new Map();
 
       this._onlineUsersCache = null;
       this._onlineUsersCacheTime = 0;
@@ -242,6 +246,9 @@ export class ChatServer {
       this._noimgSaveTimer = null;
       this._colorSaveTimer = null;
       this._allTimers = new Set();
+      this._pointSaveTimers = new Map();
+      this._pendingPointSaves = new Map();
+      this._pointSaveChains = new Map();
       this._pendingEvents = [];
       this._eventQueue = [];
       this.db = null;
@@ -295,7 +302,34 @@ export class ChatServer {
     }
   }
 
+  async _flushPendingPointSaves() {
+    try {
+      const timers = this._pointSaveTimers || new Map();
+      for (const id of timers.values()) this._cleartrackedTimeout(id);
+      timers.clear();
+
+      const pending = Array.from((this._pendingPointSaves || new Map()).values());
+      this._pendingPointSaves?.clear();
+
+      // Tunggu penulisan yang sudah berjalan agar nilai terakhir ditulis sesudahnya.
+      const running = Array.from((this._pointSaveChains || new Map()).values());
+      if (running.length) await Promise.allSettled(running);
+
+      if (this.db && pending.length) {
+        await Promise.allSettled(pending.map(item =>
+          this._savePoint(item.roomName, item.seatNumber, item.pointData)
+        ));
+      }
+    } catch (e) {}
+  }
+
   _clearAllTimers() {
+    if (this._pointSaveTimers) {
+      for (const id of this._pointSaveTimers.values()) {
+        this._cleartrackedTimeout(id);
+      }
+      this._pointSaveTimers.clear();
+    }
     if (this._noimgSaveTimer) {
       try { clearTimeout(this._noimgSaveTimer); } catch (e) {}
       try { this._allTimers?.delete(this._noimgSaveTimer); } catch (e) {}
@@ -1758,6 +1792,56 @@ export class ChatServer {
     } catch (e) {}
   }
 
+  // Simpan posisi di belakang jalur realtime. Perubahan berulang untuk
+  // room/seat yang sama digabung, dan penulisan untuk key yang sama diserialkan.
+  _schedulePointSave(roomName, seatNumber, pointData) {
+    try {
+      if (!this.db || this.closing || this.isDestroyed) return;
+      if (!this._pointSaveTimers) this._pointSaveTimers = new Map();
+      if (!this._pendingPointSaves) this._pendingPointSaves = new Map();
+      if (!this._pointSaveChains) this._pointSaveChains = new Map();
+
+      const key = `point_${roomName}_${seatNumber}`;
+      this._pendingPointSaves.set(key, { roomName, seatNumber, pointData });
+
+      const oldTimer = this._pointSaveTimers.get(key);
+      if (oldTimer) this._cleartrackedTimeout(oldTimer);
+
+      const timer = this._trackTimeout(async () => {
+        this._pointSaveTimers.delete(key);
+        const pending = this._pendingPointSaves.get(key);
+        if (!pending || this.closing || this.isDestroyed) return;
+        this._pendingPointSaves.delete(key);
+
+        const previous = this._pointSaveChains.get(key) || Promise.resolve();
+        const next = previous.catch(() => {}).then(() => {
+          if (this.closing || this.isDestroyed) return;
+          return this._savePoint(
+            pending.roomName, pending.seatNumber, pending.pointData
+          );
+        });
+        this._pointSaveChains.set(key, next);
+        try { await next; } catch (e) {}
+        if (this._pointSaveChains.get(key) === next) {
+          this._pointSaveChains.delete(key);
+        }
+
+        // Jika update baru datang ketika penulisan sebelumnya berjalan,
+        // pastikan nilai terbaru tetap dijadwalkan untuk disimpan.
+        if (this._pendingPointSaves.has(key) && !this._pointSaveTimers.has(key)
+          && !this.closing && !this.isDestroyed) {
+          this._schedulePointSave(
+            roomName, seatNumber, this._pendingPointSaves.get(key).pointData
+          );
+        }
+      }, C.POINT_SAVE_DEBOUNCE_MS);
+
+      if (timer !== null) this._pointSaveTimers.set(key, timer);
+    } catch (e) {
+      this._handleError?.('_schedulePointSave', e);
+    }
+  }
+
   async _savePoint(roomName, seatNumber, pointData) {
     if (!this.db) return;
     try {
@@ -2248,14 +2332,20 @@ export class ChatServer {
       const roomBucket = await this._getRoomBucket(roomName);
       if (!roomBucket) return false;
 
-      if (!pointData || (pointData.x === 0 && pointData.y === 0 && !pointData.fast)) {
-        if (roomBucket.point) delete roomBucket.point[seatNumber];
-        await this._savePoint(roomName, seatNumber, null);
-        return true;
-      }
       if (!roomBucket.point) roomBucket.point = {};
-      roomBucket.point[seatNumber] = pointData;
-      await this._savePoint(roomName, seatNumber, pointData);
+      const isEmpty = !pointData || (pointData.x === 0 && pointData.y === 0 && !pointData.fast);
+      if (isEmpty) {
+        delete roomBucket.point[seatNumber];
+        this._schedulePointSave(roomName, seatNumber, null);
+      } else {
+        const safePoint = {
+          x: Number.isFinite(Number(pointData.x)) ? Number(pointData.x) : 0,
+          y: Number.isFinite(Number(pointData.y)) ? Number(pointData.y) : 0,
+          fast: !!pointData.fast
+        };
+        roomBucket.point[seatNumber] = safePoint;
+        this._schedulePointSave(roomName, seatNumber, safePoint);
+      }
       return true;
     } catch (e) {
       return false;
@@ -2445,9 +2535,26 @@ export class ChatServer {
       if (!this._storageCache.roomsData[roomName]) {
         this._storageCache.roomsData[roomName] = { seat: {}, point: {}, mute: false };
       }
-      const pointData = { x: x || 0, y: y || 0, fast: !!fast };
-      this._storageCache.roomsData[roomName].point[seat] = pointData;
-      await this._savePoint(roomName, seat, pointData);
+
+      const roomBucket = this._storageCache.roomsData[roomName];
+      if (!roomBucket.point) roomBucket.point = {};
+
+      const pointData = {
+        x: Number.isFinite(Number(x)) ? Number(x) : 0,
+        y: Number.isFinite(Number(y)) ? Number(y) : 0,
+        fast: !!fast
+      };
+      const isEmpty = pointData.x === 0 && pointData.y === 0 && !pointData.fast;
+
+      if (isEmpty) {
+        delete roomBucket.point[seat];
+        this._schedulePointSave(roomName, seat, null);
+      } else {
+        roomBucket.point[seat] = pointData;
+        this._schedulePointSave(roomName, seat, pointData);
+      }
+
+      // Tidak menunggu D1: cache langsung siap dibaca dan caller dapat broadcast.
       return true;
     } catch (e) {
       return false;
@@ -2889,9 +2996,52 @@ export class ChatServer {
     }
   }
 
+  async _cancelPendingPointSavesForUser(username) {
+    if (!username) return;
+    try {
+      await this._ensureCacheInitialized();
+      const keys = new Set();
+      const roomsData = this._storageCache?.roomsData || {};
+
+      for (const [roomName, roomBucket] of Object.entries(roomsData)) {
+        if (!roomBucket?.seat) continue;
+        for (const [seatStr, seatData] of Object.entries(roomBucket.seat)) {
+          if (seatData?.namauser !== username) continue;
+          const seatNumber = parseInt(seatStr, 10);
+          if (!Number.isNaN(seatNumber)) keys.add(`point_${roomName}_${seatNumber}`);
+        }
+      }
+
+      // Hapus timer dan pending debounce agar koordinat user tidak ditulis lagi.
+      for (const key of keys) {
+        const timer = this._pointSaveTimers?.get(key);
+        if (timer) this._cleartrackedTimeout(timer);
+        this._pointSaveTimers?.delete(key);
+        this._pendingPointSaves?.delete(key);
+      }
+
+      // Tunggu write yang sudah mulai, lalu wipe D1 setelahnya.
+      const running = [];
+      for (const key of keys) {
+        const chain = this._pointSaveChains?.get(key);
+        if (chain) running.push(chain.catch(() => {}));
+      }
+      if (running.length) await Promise.allSettled(running);
+
+      // Cek sekali lagi untuk pending yang mungkin muncul saat write berjalan.
+      for (const key of keys) {
+        const timer = this._pointSaveTimers?.get(key);
+        if (timer) this._cleartrackedTimeout(timer);
+        this._pointSaveTimers?.delete(key);
+        this._pendingPointSaves?.delete(key);
+      }
+    } catch (e) {
+      this._handleError?.('_cancelPendingPointSavesForUser', e);
+    }
+  }
+
   async _cleanupUserCompletely(ws, options = {}) {
     const result = { removedSeats: [] };
-
     if (!ws) return result;
 
     let state = _wsCleanupState.get(ws);
@@ -2903,174 +3053,111 @@ export class ChatServer {
     state.cleaning = true;
     ws._cleaning = true;
 
+    let username = ws.username || ws._username;
+    if (!username) {
+      try {
+        const att = this._getAttachment(ws);
+        username = att?.username || null;
+      } catch (e) {}
+    }
+    if (!username) {
+      for (const [user, conns] of (this.userConnections || new Map())) {
+        if (conns?.has?.(ws)) { username = user; break; }
+      }
+    }
+
     try {
-      let username = ws.username || ws._username;
-      let roomName = ws.room || ws.roomname || ws._room;
-
-      if (!ws.username && ws._username) ws.username = ws._username;
-      if (!ws._username && ws.username) ws._username = ws.username;
-      if (!ws.room && ws._room) ws.room = ws._room;
-      if (!ws._room && ws.room) ws._room = ws.room;
-      if (!ws.room && ws.roomname) ws.room = ws.roomname;
-      if (!ws.roomname && ws.room) ws.roomname = ws.room;
-
-      if (!username || !roomName) {
-        try {
-          const att = this._getAttachment(ws);
-          if (att?.username) {
-            username = username || att.username;
-            ws.username = ws.username || att.username;
-            ws._username = ws._username || att.username;
-          }
-          if (att?.seatInfo?.room) {
-            roomName = roomName || att.seatInfo.room;
-            ws.room = ws.room || att.seatInfo.room;
-            ws._room = ws._room || att.seatInfo.room;
-            ws.roomname = ws.roomname || att.seatInfo.room;
-          }
-          if (att?.room) {
-            roomName = roomName || att.room;
-            ws.room = ws.room || att.room;
-            ws._room = ws._room || att.room;
-            ws.roomname = ws.roomname || att.room;
-          }
-        } catch (e) {}
-      }
-
-      if (!username) {
-        for (const [user, conns] of (this.userConnections || new Map())) {
-          if (conns?.has?.(ws)) {
-            username = user;
-            ws.username = ws.username || user;
-            ws._username = ws._username || user;
-            break;
-          }
-        }
-      }
-
-      if (!roomName) {
-        for (const [rName, clients] of (this.roomClients || new Map())) {
-          if (clients?.has?.(ws)) {
-            roomName = rName;
-            ws.room = ws.room || rName;
-            ws._room = ws._room || rName;
-            ws.roomname = ws.roomname || rName;
-            break;
-          }
-        }
-      }
-
-      const isMulti = this.wsActiveMulti?.has(ws) || false;
-
-      let userIsActuallyMulti = false;
       if (username) {
-        try {
-          await this._ensureCacheInitialized();
-          const roomsData = this._storageCache?.roomsData || {};
-          for (const rBucket of Object.values(roomsData)) {
-            if (!rBucket?.seat) continue;
-            for (const seatData of Object.values(rBucket.seat)) {
-              if (seatData?.namauser === username && seatData.isMulti === true) {
-                userIsActuallyMulti = true;
-                break;
+        if (!this._userCleanupLocks) this._userCleanupLocks = new Map();
+        const activeCleanup = this._userCleanupLocks.get(username);
+        if (activeCleanup) {
+          await activeCleanup;
+        } else {
+          const cleanupPromise = (async () => {
+            // Disconnect satu socket mengakhiri seluruh sesi username ini.
+            // Tandai dan tutup semua socket lain agar tidak bisa membuat data baru.
+            const userSockets = new Set(this.userConnections?.get(username) || []);
+            userSockets.add(ws);
+            for (const [, clients] of (this.roomClients || new Map())) {
+              for (const client of clients || []) {
+                if (client === ws || client?.username === username || client?._username === username) {
+                  userSockets.add(client);
+                }
               }
             }
-            if (userIsActuallyMulti) break;
-          }
-        } catch (e) {}
-      }
+            for (const client of (this.wsSet || [])) {
+              let attachmentUsername = null;
+              try { attachmentUsername = this._getAttachment(client)?.username || null; } catch (e) {}
+              if (client === ws || client?.username === username || client?._username === username
+                || attachmentUsername === username) {
+                userSockets.add(client);
+              }
+            }
 
-      if (isMulti && !userIsActuallyMulti) {
-        try { this.wsActiveMulti?.delete(ws); } catch (e) {}
-      }
+            for (const client of userSockets) {
+              try { client._closing = true; client._cleaning = true; } catch (e) {}
+            }
 
-      if (userIsActuallyMulti) {
-        if (username) {
-          const conns = this.userConnections?.get(username);
-          if (conns) {
-            try { conns.delete(ws); } catch (e) {}
-            if (conns.size === 0) {
-              try { this.userConnections.delete(username); } catch (e) {}
+            // Pastikan debounce/write koordinat selesai sebelum data kursi dihapus.
+            await this._cancelPendingPointSavesForUser(username);
+
+            // Hapus seluruh kursi, posisi, indeks, cache profil, termasuk data multi.
+            result.removedSeats = await this._wipeUserEverywhere(username);
+
+            // Hapus seluruh referensi koneksi username ini; tidak ada koneksi lain
+            // yang boleh mempertahankan data atau menghidupkan kembali sesi lama.
+            try { this.userConnections?.delete(username); } catch (e) {}
+            for (const client of userSockets) {
+              for (const [, clients] of (this.roomClients || new Map())) {
+                try { clients.delete(client); } catch (e) {}
+              }
+              try { this.wsSet?.delete(client); } catch (e) {}
+              try { this.wsActiveMulti?.delete(client); } catch (e) {}
+              const clientState = _wsCleanupState.get(client);
+              if (clientState) {
+                clientState.cleanupDone = true;
+                clientState.cleaning = false;
+              } else {
+                try { _wsCleanupState.set(client, { cleanupDone: true, cleaning: false }); } catch (e) {}
+              }
+              try { client._cleaning = false; } catch (e) {}
+              if (client !== ws && !this.isDestroyed && client.readyState === 1) {
+                try { client.close(1000, 'User session removed'); } catch (e) {}
+              }
+            }
+
+            this._onlineUsersCache = null;
+            this._onlineUsersCacheTime = 0;
+            this._roomCountsCache = null;
+            this._roomCountsCacheTime = 0;
+          })();
+
+          this._userCleanupLocks.set(username, cleanupPromise);
+          try {
+            await cleanupPromise;
+          } finally {
+            if (this._userCleanupLocks.get(username) === cleanupPromise) {
+              this._userCleanupLocks.delete(username);
             }
           }
         }
-        if (roomName) {
-          const clients = this.roomClients?.get(roomName);
-          if (clients) try { clients.delete(ws); } catch (e) {}
+      } else {
+        // Username tidak diketahui: bersihkan set koneksi untuk socket ini saja.
+        for (const [, clients] of (this.roomClients || new Map())) {
+          try { clients.delete(ws); } catch (e) {}
         }
         try { this.wsSet?.delete(ws); } catch (e) {}
         try { this.wsActiveMulti?.delete(ws); } catch (e) {}
-
-        state.cleanupDone = true;
-        return result;
       }
 
-      let stillConnected = false;
-      if (username) {
-        const conns = this.userConnections?.get(username);
-        if (conns) {
-          for (const c of conns) {
-            if (c !== ws && c?.readyState === 1) {
-              stillConnected = true;
-              break;
-            }
-          }
-        }
+      if (!this.isDestroyed && !options.skipClose && ws.readyState === 1) {
+        try { ws.close(1000, 'Cleanup'); } catch (e) {}
       }
-
-      const joinedAgo = Date.now() - (ws._joinedAt || 0);
-      const withinGrace = ws._joinedAt && joinedAgo < C.JOIN_CLEANUP_GRACE_MS;
-
-      if (username && !stillConnected && !this._isRestoring && !withinGrace) {
-        try {
-          await _withTimeout(
-            this._forceDeleteFromD1(username),
-            C.D1_DELETE_TIMEOUT_MS,
-            'cleanupForceDelete'
-          );
-        } catch (e) {}
-        try {
-          await _withTimeout(
-            this._lightDeleteAllSeatsForUser(username),
-            C.D1_DELETE_TIMEOUT_MS,
-            'cleanupLightDelete'
-          );
-        } catch (e) {}
-      }
-
-      if (this.userConnections && username) {
-        const conns = this.userConnections.get(username);
-        if (conns) {
-          try { conns.delete(ws); } catch (e) {}
-          if (conns.size === 0) {
-            try { this.userConnections.delete(username); } catch (e) {}
-          }
-        }
-      }
-
-      if (this.roomClients) {
-        for (const [, clients] of this.roomClients) {
-          try { clients.delete(ws); } catch (e) {}
-        }
-      }
-
-      try { this.wsSet?.delete(ws); } catch (e) {}
-      try { this.wsActiveMulti?.delete(ws); } catch (e) {}
-
-      this._onlineUsersCache = null;
-      this._onlineUsersCacheTime = 0;
-      this._roomCountsCache = null;
-      this._roomCountsCacheTime = 0;
-
-      if (!this.isDestroyed && !options.skipClose) {
-        try {
-          if (ws.readyState === 1) ws.close(1000, "Cleanup");
-        } catch (e) {}
-      }
-
       state.cleanupDone = true;
     } catch (e) {
-      state.cleanupDone = true;
+      this._handleError?.('_cleanupUserCompletely', e);
+      // Jangan tandai selesai jika penghapusan gagal; event berikutnya boleh retry.
+      state.cleanupDone = false;
     } finally {
       state.cleaning = false;
       ws._cleaning = false;
@@ -4046,6 +4133,19 @@ export class ChatServer {
         this._userJoinLock,
         `join_user_${username}`,
         async () => {
+          // Jika username yang sama sudah terhubung dari socket lama,
+          // sesi lama harus dibersihkan sebelum socket baru didaftarkan.
+          // Socket baru (ws) sengaja dikecualikan agar tidak ikut terhapus.
+          let previousConnections = [];
+          try {
+            previousConnections = Array.from(this.userConnections?.get(username) || [])
+              .filter(client => client && client !== ws);
+          } catch (e) {}
+
+          if (previousConnections.length > 0) {
+            await this._cleanupUserCompletely(previousConnections[0]);
+          }
+
           const isMultiUser = this._userNoimgCache?.has(username) === true;
 
           if (!isNewUser && isMultiUser) {
@@ -5371,6 +5471,7 @@ export class ChatServer {
     this.closing = true;
 
     this._stopAllMultyLoops();
+    await this._flushPendingPointSaves();
     this._clearAllTimers();
 
     const wsCopy = Array.from(this.wsSet || new Set());
