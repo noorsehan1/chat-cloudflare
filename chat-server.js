@@ -3515,8 +3515,7 @@ export class ChatServer {
       return 0;
     }
   }
-
-  async sendAllStateTo(ws, room, excludeSelf = false) {
+async sendAllStateTo(ws, room, excludeSelf = false) {
     try {
       if (!ws?.username) return;
 
@@ -3550,17 +3549,11 @@ export class ChatServer {
         }
         this.safeSend(ws, ["roomUserCount", room, count]);
 
-        if (allSeats && Object.keys(allSeats).length > 0) {
-          if (excludeSelf && selfSeat && allSeats[selfSeat]) {
-            const filtered = { ...allSeats };
-            delete filtered[selfSeat];
-            if (Object.keys(filtered).length > 0) {
-              this.safeSend(ws, ["allUpdateKursiList", room, filtered]);
-            }
-          } else {
-            this.safeSend(ws, ["allUpdateKursiList", room, allSeats]);
-          }
+        let seatsToSend = allSeats && typeof allSeats === 'object' ? { ...allSeats } : {};
+        if (excludeSelf && selfSeat && seatsToSend[selfSeat]) {
+          delete seatsToSend[selfSeat];
         }
+        this.safeSend(ws, ["allUpdateKursiList", room, seatsToSend]);
 
         if (allPoints && Object.keys(allPoints).length > 0) {
           let filteredPoints = Object.entries(allPoints).map(([seat, point]) => ({
