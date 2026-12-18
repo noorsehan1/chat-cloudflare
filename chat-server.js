@@ -110,6 +110,11 @@ function _parseColorVal(v, def) {
   return isNaN(n) ? def : n;
 }
 
+function _normalizeChatWhitespace(value) {
+  if (value === undefined || value === null) return "";
+  return String(value).replace(/\\s+/gu, " ").trim();
+}
+
 function _safeStringify(obj) {
   try {
     return JSON.stringify(obj);
@@ -4925,7 +4930,8 @@ async sendAllStateTo(ws, room, excludeSelf = false) {
         }
 
         case "chat": {
-          const [chatRoom, chatNoimg, chatUser, chatMsg, chatColor, chatTextColor] = args;
+          const [chatRoom, chatNoimg, chatUser, rawChatMsg, chatColor, chatTextColor] = args;
+          const chatMsg = _normalizeChatWhitespace(rawChatMsg);
           if (!chatMsg || !ROOMS_SET.has(chatRoom)) break;
           const found = await this._findUserInAnyRoom(chatUser);
           if (!found || found.room !== chatRoom) break;
@@ -5020,7 +5026,8 @@ async sendAllStateTo(ws, room, excludeSelf = false) {
         }
 
         case "private": {
-          const [privTarget, privNoimg, privMsg, privSender] = args;
+          const [privTarget, privNoimg, rawPrivMsg, privSender] = args;
+          const privMsg = _normalizeChatWhitespace(rawPrivMsg);
           if (privTarget && privMsg) {
             const targetConns = this.userConnections?.get(privTarget);
             if (targetConns) {
