@@ -112,7 +112,13 @@ function _parseColorVal(v, def) {
 
 function _normalizeChatWhitespace(value) {
   if (value === undefined || value === null) return "";
-  return String(value).replace(/\\s+/gu, " ").trim();
+
+  return String(value)
+    // Hapus karakter Unicode tak terlihat / filler yang dapat dipakai untuk spam.
+    .replace(/[\u00AD\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFEFF\uFFA0]/gu, "")
+    // Satukan semua whitespace (termasuk tab dan baris baru) menjadi satu spasi.
+    .replace(/\s+/gu, " ")
+    .trim();
 }
 
 function _safeStringify(obj) {
